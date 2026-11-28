@@ -685,12 +685,14 @@ class AJCore_REST_API {
 			'/ops/chat/sessions/(?P<id>\d+)/close'    => array( 'methods' => 'POST', 'callback' => 'close_ops_chat_session', 'permission' => 'can_manage_ops_api' ),
 			'/ops/chat/sessions/(?P<id>\d+)'          => array( 'methods' => 'DELETE', 'callback' => 'delete_ops_chat_session', 'permission' => 'can_manage_ops_api' ),
 			'/ops/chat/reset'                          => array( 'methods' => 'POST', 'callback' => 'reset_ops_chat_sessions', 'permission' => 'can_manage_ops_api' ),
-			// Visitor History (Live Monitor's durable log) — same service-account trust model as
-			// /chat/sessions above: written by AJOps' server.js when a presence socket disconnects,
-			// never called by a visitor browser directly.
-			'/chat/visitors/log'                       => array( 'methods' => 'POST', 'callback' => 'log_visitor_history', 'permission' => 'can_manage_ops_api' ),
-			'/chat/visitors/log/(?P<id>\d+)/close'     => array( 'methods' => 'POST', 'callback' => 'close_visitor_history_row', 'permission' => 'can_manage_ops_api' ),
-			// "Live Visitors" self-identify prompt — same trust model as /chat/visitors/log above:
+			// Visit recording — public, called by the visitor's browser on this site (see the
+			// visit-recording block near visitor_open()). AJCore owns visits; AJOps is not involved.
+			'/visitor/open'                            => array( 'methods' => 'POST', 'callback' => 'visitor_open', 'permission' => 'public_permission' ),
+			'/visitor/ping'                            => array( 'methods' => 'POST', 'callback' => 'visitor_ping', 'permission' => 'public_permission' ),
+			'/visitor/leave'                           => array( 'methods' => 'POST', 'callback' => 'visitor_leave', 'permission' => 'public_permission' ),
+			// Optional city/region/browser-version enrichment from AJOps' socket server (service account).
+			'/chat/visitors/log/(?P<id>\d+)/enrich'    => array( 'methods' => 'POST', 'callback' => 'enrich_visitor_history_row', 'permission' => 'can_manage_ops_api' ),
+			// "Live Visitors" self-identify prompt — service account only:
 			// relayed by AJOps' server.js from the widget's presence socket, never called by a visitor
 			// browser directly. Creates a Lead and auto-links it to the visitor (see identify_visitor()).
 			'/chat/visitors/identify'                  => array( 'methods' => 'POST', 'callback' => 'identify_visitor', 'permission' => 'can_manage_ops_api' ),
@@ -809,8 +811,10 @@ class AJCore_REST_API {
 			array( 'surface' => 'OPS', 'method' => 'POST', 'path' => '/ops/chat/sessions/{id}/unclaim', 'auth' => 'Admin', 'purpose' => 'Clears a Live Chat session\'s assignment.', 'app' => 'OPS live chat' ),
 			array( 'surface' => 'OPS', 'method' => 'DELETE', 'path' => '/ops/chat/sessions/{id}', 'auth' => 'Admin', 'purpose' => 'Deletes a Live Chat session and its messages (e.g. test data).', 'app' => 'OPS live chat' ),
 			array( 'surface' => 'OPS', 'method' => 'POST', 'path' => '/ops/chat/reset', 'auth' => 'Admin', 'purpose' => 'Deletes every Live Chat session/message across every site. Not scoped or reversible.', 'app' => 'OPS live chat' ),
-			array( 'surface' => 'System', 'method' => 'POST', 'path' => '/chat/visitors/log', 'auth' => 'Admin (AJOps service account)', 'purpose' => 'Opens a Visitor History row (ended_at NULL) when a Live Monitor presence socket connects; returns its id.', 'app' => 'Live Chat' ),
-			array( 'surface' => 'System', 'method' => 'POST', 'path' => '/chat/visitors/log/{id}/close', 'auth' => 'Admin (AJOps service account)', 'purpose' => 'Closes a Visitor History row (sets ended_at + final last_page/page_views) when its presence socket disconnects.', 'app' => 'Live Chat' ),
+			array( 'surface' => 'Public', 'method' => 'POST', 'path' => '/visitor/open', 'auth' => 'Public (site visitor)', 'purpose' => 'Starts or continues (within 30 min) a visit row for the widget\'s visitor_uuid; returns its id plus visit count and total seconds.', 'app' => 'Live Chat' ),
+			array( 'surface' => 'Public', 'method' => 'POST', 'path' => '/visitor/ping', 'auth' => 'Public (site visitor)', 'purpose' => 'Visit heartbeat (id + visitor_uuid). Online = pinged within 2 min.', 'app' => 'Live Chat' ),
+			array( 'surface' => 'Public', 'method' => 'POST', 'path' => '/visitor/leave', 'auth' => 'Public (site visitor)', 'purpose' => 'Ends a visit (sendBeacon on pagehide).', 'app' => 'Live Chat' ),
+			array( 'surface' => 'System', 'method' => 'POST', 'path' => '/chat/visitors/log/{id}/enrich', 'auth' => 'Admin (AJOps service account)', 'purpose' => 'Adds city/region and versioned browser/OS to a visit row. Optional.', 'app' => 'Live Chat' ),
 			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/visitors', 'auth' => 'Admin', 'purpose' => 'Visitor History grouped by visitor_uuid, joined with any linked Lead/Customer. Filters: site_uuid, search, online (1 = currently connected — ended_at IS NULL on their latest row).', 'app' => 'OPS live chat' ),
 			array( 'surface' => 'OPS', 'method' => 'POST', 'path' => '/ops/visitors/{uuid}/link', 'auth' => 'Admin', 'purpose' => 'Links a visitor_uuid to a Stripe customer OR a lead (mutually exclusive) — persists across every past and future Visitor History row for that visitor.', 'app' => 'OPS live chat' ),
 			array( 'surface' => 'OPS', 'method' => 'POST', 'path' => '/ops/visitors/{uuid}/unlink', 'auth' => 'Admin', 'purpose' => 'Clears a visitor_uuid\'s linked Lead/Customer.', 'app' => 'OPS live chat' ),
@@ -5654,106 +5658,225 @@ class AJCore_REST_API {
 		return $this->portal_table( 'aj_portal_visitor_identities' );
 	}
 
-	/** Written by AJOps' server.js the moment a Live Monitor presence socket CONNECTS — ended_at
-	 *  starts NULL (an open row means "still on the site"), returning the row id so server.js can
-	 *  close it out later. This makes "currently online" derivable from AJCore itself (get_ops_
-	 *  visitor_history( online=1 )), not just AJOps' in-memory presenceSockets — anything that only
-	 *  talks to AJCore (the iOS app, notably) can poll it the same way it already polls chat. */
-	public function log_visitor_history( WP_REST_Request $request ) {
-		$pdb   = $this->get_portal_db();
+	/*
+	 * Visit recording — written by the visitor's own browser (ajcore-chat-widget.js), straight to the
+	 * WordPress site it is on. AJCore is the system of record for visits: nothing here depends on
+	 * AJOps being up. AJOps' socket server only adds what WordPress can't do (instant staff push,
+	 * city/region geo lookup via enrich_visitor_history_row()).
+	 *
+	 * Lifecycle of one visit row:
+	 *   open  — page load. Continues the visitor's latest row if it was active within
+	 *           VISIT_SESSION_GAP (one visit = one browsing session, not one page load);
+	 *           otherwise inserts a new row.
+	 *   ping  — heartbeat every ~45s while the page is open; bumps last_seen_at.
+	 *   leave — sendBeacon on pagehide; sets ended_at. The next page load's open un-ends it.
+	 * "Online" = ended_at IS NULL and last_seen_at within VISIT_ONLINE_WINDOW. A tab that dies
+	 * without a beacon (mobile, crash) simply stops pinging and drops offline on its own, and its
+	 * duration stops at last_seen_at — no ghost rows, no fake hours.
+	 *
+	 * All timestamps are UTC (gmdate()); every consumer (AJOps, AJOpsiOS, the admin tab) reads them
+	 * as UTC.
+	 */
+	const VISIT_SESSION_GAP   = 1800; // seconds: return within 30 min = same visit
+	const VISIT_ONLINE_WINDOW = 120;  // seconds since last heartbeat to still count as online
+	const VISIT_OPEN_LIMIT    = 30;   // new visit rows per IP per 10 minutes
+
+	/** Adds last_seen_at to tables created before visits were recorded by AJCore itself. Guarded
+	 *  by an autoloaded option so the SHOW COLUMNS check runs once per site, not per request. */
+	private function ensure_visitor_log_schema( $pdb, $table ) {
+		// Keyed to the DB + table so switching this site to/from a shared portal DB re-checks.
+		$marker = '2:' . md5( (string) $pdb->dbname . '|' . $table );
+		if ( $marker === (string) get_option( 'ajcore_visitor_log_schema', '' ) ) {
+			return;
+		}
+		if ( ! $pdb->get_var( "SHOW COLUMNS FROM `{$table}` LIKE 'last_seen_at'" ) ) { // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$pdb->query( "ALTER TABLE `{$table}` ADD COLUMN last_seen_at datetime NULL AFTER ended_at, ADD KEY last_seen_at (last_seen_at)" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		}
+		update_option( 'ajcore_visitor_log_schema', $marker, true );
+	}
+
+	/** Shared table lookup + schema check for every visit endpoint. Null when the table is missing. */
+	private function visitor_log_table_ready( $pdb ) {
 		$table = $this->get_visitor_log_table();
 		if ( ! $this->table_exists( $pdb, $table ) ) {
-			return new WP_Error( 'no_table', __( 'Visitor log table does not exist.', 'ajforms' ), array( 'status' => 503 ) );
+			return null;
 		}
+		$this->ensure_visitor_log_schema( $pdb, $table );
+		return $table;
+	}
 
-		$visitor_uuid = sanitize_text_field( (string) $request->get_param( 'visitor_uuid' ) );
-		if ( '' === $visitor_uuid ) {
-			return new WP_Error( 'missing_visitor_uuid', __( 'visitor_uuid is required.', 'ajforms' ), array( 'status' => 400 ) );
-		}
+	/** visitor_uuid is generated by the widget (crypto.randomUUID or an equivalent v4 shape). */
+	private function sanitize_visitor_uuid( $value ) {
+		$value = (string) $value;
+		return preg_match( '/^[A-Za-z0-9-]{8,64}$/', $value ) ? $value : '';
+	}
 
-		$started_at = sanitize_text_field( (string) $request->get_param( 'started_at' ) );
-		$ended_at   = sanitize_text_field( (string) $request->get_param( 'ended_at' ) );
-
-		$pdb->insert(
-			$table,
-			array(
-				'site_uuid'    => sanitize_text_field( (string) $request->get_param( 'site_uuid' ) ),
-				'visitor_uuid' => $visitor_uuid,
-				'ip_address'   => sanitize_text_field( (string) $request->get_param( 'ip_address' ) ),
-				'country'      => sanitize_text_field( (string) $request->get_param( 'country' ) ),
-				'region'       => sanitize_text_field( (string) $request->get_param( 'region' ) ),
-				'city'         => sanitize_text_field( (string) $request->get_param( 'city' ) ),
-				'browser'      => sanitize_text_field( (string) $request->get_param( 'browser' ) ),
-				'os'           => sanitize_text_field( (string) $request->get_param( 'os' ) ),
-				'device_type'  => sanitize_text_field( (string) $request->get_param( 'device_type' ) ),
-				'landing_page' => esc_url_raw( (string) $request->get_param( 'landing_page' ) ),
-				'last_page'    => esc_url_raw( (string) $request->get_param( 'last_page' ) ),
-				'referrer'     => esc_url_raw( (string) $request->get_param( 'referrer' ) ),
-				'page_views'   => max( 1, absint( $request->get_param( 'page_views' ) ) ),
-				// gmdate(), NOT current_time('mysql') — this column is UTC by contract (see the
-				// get_ops_visitor_history() comment below); server.js always sends started_at in
-				// practice, so this fallback is only a safety net, but a WP-local fallback here would
-				// silently corrupt that contract the moment it's ever actually used.
-				'started_at'   => '' !== $started_at ? $started_at : gmdate( 'Y-m-d H:i:s' ),
-				// $wpdb treats an explicit PHP null as SQL NULL regardless of the '%s' format given —
-				// this is what makes the row read as "still online" until close_visitor_history_row().
-				'ended_at'     => '' !== $ended_at ? $ended_at : null,
-			),
-			array( '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s' )
-		);
-
-		// Total visits + cumulative time-on-site as of right now (including the row just inserted
-		// above) — returned so server.js can seed its in-memory Live Monitor entry with them instead
-		// of Live Monitor only ever knowing about the CURRENT session (presence is transient, never
-		// persisted — see presenceSockets' own comment in server.js). Same total_seconds computation
-		// as get_ops_visitor_history() above, just for one visitor_uuid instead of the whole list.
-		// gmdate(), NOT current_time('mysql') — started_at/ended_at are written by AJOps' server.js
-		// via toMysqlDatetime() (Date#toISOString, always UTC), so "now" has to be UTC too or this
-		// silently drifts by whatever this WP site's configured timezone offset is.
+	/** Visit count + cumulative seconds on site for one visitor, across every visit row. */
+	private function visitor_totals( $pdb, $table, $visitor_uuid ) {
 		$agg = $pdb->get_row( $pdb->prepare(
-			"SELECT COUNT(*) AS visits, SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, IF(started_at >= %s, %s, started_at)))) AS total_seconds
-			FROM `{$table}` WHERE visitor_uuid = %s",
-			gmdate( 'Y-m-d H:i:s', time() - 6 * HOUR_IN_SECONDS ),
-			gmdate( 'Y-m-d H:i:s' ),
+			"SELECT COUNT(*) AS visits, SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, last_seen_at, started_at))) AS total_seconds
+			FROM `{$table}` WHERE visitor_uuid = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 			$visitor_uuid
 		), ARRAY_A );
+		return array(
+			'visits'        => $agg ? max( 1, (int) $agg['visits'] ) : 1,
+			'total_seconds' => $agg ? max( 0, (int) $agg['total_seconds'] ) : 0,
+		);
+	}
 
+	/** POST /visitor/open — public, called by the widget on every page load. */
+	public function visitor_open( WP_REST_Request $request ) {
+		$pdb   = $this->get_portal_db();
+		$table = $this->visitor_log_table_ready( $pdb );
+		if ( ! $table ) {
+			return new WP_Error( 'no_table', __( 'Visitor log table does not exist.', 'ajforms' ), array( 'status' => 503 ) );
+		}
+		$visitor_uuid = $this->sanitize_visitor_uuid( $request->get_param( 'visitor_uuid' ) );
+		if ( '' === $visitor_uuid ) {
+			return new WP_Error( 'invalid_visitor_uuid', __( 'Invalid visitor_uuid.', 'ajforms' ), array( 'status' => 400 ) );
+		}
+
+		$now  = gmdate( 'Y-m-d H:i:s' );
+		$page = esc_url_raw( (string) $request->get_param( 'page' ) );
+
+		// Continue the current visit if this browser was active recently. Only rows written by
+		// this code path have last_seen_at — legacy AJOps-written rows are never continued.
+		$latest = $pdb->get_row( $pdb->prepare(
+			"SELECT id, COALESCE(ended_at, last_seen_at) AS last_activity FROM `{$table}`
+			WHERE visitor_uuid = %s AND last_seen_at IS NOT NULL ORDER BY id DESC LIMIT 1", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$visitor_uuid
+		), ARRAY_A );
+		$session_cutoff = gmdate( 'Y-m-d H:i:s', time() - self::VISIT_SESSION_GAP );
+
+		if ( $latest && (string) $latest['last_activity'] >= $session_cutoff ) {
+			$id = (int) $latest['id'];
+			$pdb->query( $pdb->prepare(
+				"UPDATE `{$table}` SET ended_at = NULL, last_seen_at = %s, last_page = %s, page_views = page_views + 1 WHERE id = %d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$now,
+				$page,
+				$id
+			) );
+		} else {
+			$ip = class_exists( 'AJForms' ) ? AJForms::get_client_ip_address() : '';
+			// Light abuse guard on the only public write that creates rows.
+			$rate_key = 'ajcore_vopen_' . md5( $ip );
+			$opened   = (int) get_transient( $rate_key );
+			if ( $opened >= self::VISIT_OPEN_LIMIT ) {
+				return new WP_Error( 'rate_limited', __( 'Too many requests.', 'ajforms' ), array( 'status' => 429 ) );
+			}
+			set_transient( $rate_key, $opened + 1, 10 * MINUTE_IN_SECONDS );
+
+			$user_agent = isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '';
+			$ua         = class_exists( 'AJForms' ) ? AJForms::parse_user_agent( $user_agent ) : array( 'browser' => '', 'os' => '', 'device_type' => '' );
+			// Cloudflare (Hostinger CDN) sends the visitor's country; city/region come later from
+			// AJOps' enrich call when it is reachable.
+			$country = isset( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ) ) : '';
+			$country = preg_match( '/^[A-Z]{2}$/', $country ) && 'XX' !== $country && 'T1' !== $country ? $country : '';
+
+			$pdb->insert(
+				$table,
+				array(
+					'site_uuid'    => (string) get_option( 'ajcore_site_uuid', '' ),
+					'visitor_uuid' => $visitor_uuid,
+					'ip_address'   => $ip,
+					'country'      => $country,
+					'browser'      => 'Unknown' === $ua['browser'] ? '' : (string) $ua['browser'],
+					'os'           => 'Unknown' === $ua['os'] ? '' : (string) $ua['os'],
+					'device_type'  => strtolower( (string) $ua['device_type'] ),
+					'landing_page' => $page,
+					'last_page'    => $page,
+					'referrer'     => esc_url_raw( (string) $request->get_param( 'referrer' ) ),
+					'page_views'   => 1,
+					'started_at'   => $now,
+					'last_seen_at' => $now,
+				),
+				array( '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%d', '%s', '%s' )
+			);
+			$id = (int) $pdb->insert_id;
+			if ( ! $id ) {
+				return new WP_Error( 'insert_failed', __( 'Could not record the visit.', 'ajforms' ), array( 'status' => 500 ) );
+			}
+		}
+
+		$totals = $this->visitor_totals( $pdb, $table, $visitor_uuid );
 		return rest_ensure_response( array(
 			'success'       => true,
-			'id'            => (int) $pdb->insert_id,
-			'visits'        => $agg ? (int) $agg['visits'] : 1,
-			'total_seconds' => $agg ? (int) $agg['total_seconds'] : 0,
+			'id'            => $id,
+			'visits'        => $totals['visits'],
+			'total_seconds' => $totals['total_seconds'],
+			'ping_seconds'  => 45,
 		) );
 	}
 
-	/** Closes out a Visitor History row when its presence socket disconnects — sets ended_at (so it
-	 *  drops out of the online=1 filter) and the visit's final last_page/page_views. */
-	public function close_visitor_history_row( WP_REST_Request $request ) {
+	/** POST /visitor/ping — public heartbeat. `gone: true` tells the widget to open a new row
+	 *  (the row was deleted by staff, or the id is not this browser's). */
+	public function visitor_ping( WP_REST_Request $request ) {
 		$pdb   = $this->get_portal_db();
-		$table = $this->get_visitor_log_table();
+		$table = $this->visitor_log_table_ready( $pdb );
+		$id    = absint( $request->get_param( 'id' ) );
+		$uuid  = $this->sanitize_visitor_uuid( $request->get_param( 'visitor_uuid' ) );
+		if ( ! $table || ! $id || '' === $uuid ) {
+			return rest_ensure_response( array( 'success' => false, 'gone' => true ) );
+		}
+		$updated = $pdb->query( $pdb->prepare(
+			"UPDATE `{$table}` SET last_seen_at = %s, ended_at = NULL WHERE id = %d AND visitor_uuid = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			gmdate( 'Y-m-d H:i:s' ),
+			$id,
+			$uuid
+		) );
+		if ( ! $updated ) {
+			// 0 rows also happens when nothing changed within the same second — confirm the row exists.
+			$exists = $pdb->get_var( $pdb->prepare( "SELECT id FROM `{$table}` WHERE id = %d AND visitor_uuid = %s", $id, $uuid ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			if ( ! $exists ) {
+				return rest_ensure_response( array( 'success' => false, 'gone' => true ) );
+			}
+		}
+		return rest_ensure_response( array( 'success' => true ) );
+	}
+
+	/** POST /visitor/leave — public, sent with navigator.sendBeacon on pagehide. */
+	public function visitor_leave( WP_REST_Request $request ) {
+		$pdb   = $this->get_portal_db();
+		$table = $this->visitor_log_table_ready( $pdb );
+		$id    = absint( $request->get_param( 'id' ) );
+		$uuid  = $this->sanitize_visitor_uuid( $request->get_param( 'visitor_uuid' ) );
+		if ( $table && $id && '' !== $uuid ) {
+			$now = gmdate( 'Y-m-d H:i:s' );
+			$pdb->query( $pdb->prepare(
+				"UPDATE `{$table}` SET ended_at = %s, last_seen_at = %s WHERE id = %d AND visitor_uuid = %s AND ended_at IS NULL", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$now,
+				$now,
+				$id,
+				$uuid
+			) );
+		}
+		return rest_ensure_response( array( 'success' => true ) );
+	}
+
+	/** POST /chat/visitors/log/{id}/enrich — AJOps service account only. Adds what AJOps' socket
+	 *  server knows and WordPress doesn't: city/region (geoip) and versioned browser/OS names.
+	 *  Optional by design — a visit is fully recorded without it. */
+	public function enrich_visitor_history_row( WP_REST_Request $request ) {
+		$pdb   = $this->get_portal_db();
+		$table = $this->visitor_log_table_ready( $pdb );
 		$id    = absint( $request['id'] );
-		if ( ! $this->table_exists( $pdb, $table ) || ! $id ) {
-			return rest_ensure_response( array( 'success' => true ) );
+		$uuid  = $this->sanitize_visitor_uuid( $request->get_param( 'visitor_uuid' ) );
+		if ( ! $table || ! $id || '' === $uuid ) {
+			return rest_ensure_response( array( 'success' => false ) );
 		}
-
-		$ended_at = sanitize_text_field( (string) $request->get_param( 'ended_at' ) );
-		// gmdate(), NOT current_time('mysql') — same UTC contract as log_visitor_history()'s
-		// started_at above.
-		$data     = array( 'ended_at' => '' !== $ended_at ? $ended_at : gmdate( 'Y-m-d H:i:s' ) );
-		$formats  = array( '%s' );
-
-		$last_page = $request->get_param( 'last_page' );
-		if ( null !== $last_page ) {
-			$data['last_page'] = esc_url_raw( (string) $last_page );
-			$formats[]         = '%s';
+		$limits  = array( 'country' => 10, 'region' => 100, 'city' => 100, 'browser' => 100, 'os' => 100, 'device_type' => 30 );
+		$data    = array();
+		$formats = array();
+		foreach ( $limits as $field => $max ) {
+			$value = substr( sanitize_text_field( (string) $request->get_param( $field ) ), 0, $max );
+			if ( '' !== $value ) {
+				$data[ $field ] = $value;
+				$formats[]      = '%s';
+			}
 		}
-		$page_views = $request->get_param( 'page_views' );
-		if ( null !== $page_views ) {
-			$data['page_views'] = max( 1, absint( $page_views ) );
-			$formats[]          = '%d';
+		if ( $data ) {
+			$pdb->update( $table, $data, array( 'id' => $id, 'visitor_uuid' => $uuid ), $formats, array( '%d', '%s' ) );
 		}
-
-		$pdb->update( $table, $data, array( 'id' => $id ), $formats, array( '%d' ) );
 		return rest_ensure_response( array( 'success' => true ) );
 	}
 
@@ -5774,22 +5897,14 @@ class AJCore_REST_API {
 		$search    = sanitize_text_field( (string) ( $request->get_param( 'search' ) ?? '' ) );
 		$online    = rest_sanitize_boolean( $request->get_param( 'online' ) ?? false );
 
-		// "Now", for the online (ended_at IS NULL) rows' still-running duration below — gmdate(), NOT
-		// current_time('mysql') or MySQL's own NOW(). started_at/ended_at are supplied by AJOps'
-		// server.js (toMysqlDatetime(), backed by Date#toISOString — always UTC), not by
-		// current_time('mysql')'s WP-site-timezone fallback in log_visitor_history() below, which in
-		// practice server.js never actually leaves unset. Using anything but UTC here silently skews
-		// every running total by this site's configured timezone offset (this is the bug behind the
-		// "date/time shown is off by several hours" report from the iOS app).
-		$now_mysql = gmdate( 'Y-m-d H:i:s' );
-		// A visit row is opened when a visitor's live connection starts and closed when it ends. If AJOps restarts
-		// (a deploy, a crash) while someone is connected, their row is never closed and would look "online" forever,
-		// and add days of fake time to their total. Anything open longer than this is treated as a ghost: not
-		// online, and counted as zero time. A real visitor on the site that long is still in AJOps' live connection.
-		$stale_cutoff = gmdate( 'Y-m-d H:i:s', time() - 6 * HOUR_IN_SECONDS );
+		$this->ensure_visitor_log_schema( $pdb, $log_table );
+		// UTC, like every visit timestamp (see the visit-recording block above). A visitor is online
+		// while their latest row is open and has pinged recently; rows from before AJCore recorded
+		// visits itself have no last_seen_at, so an unclosed one counts as zero time and never online.
+		$online_cutoff = gmdate( 'Y-m-d H:i:s', time() - self::VISIT_ONLINE_WINDOW );
 
 		$where  = array( '1=1' );
-		$params = array( $stale_cutoff, $now_mysql );
+		$params = array();
 		if ( '' !== $site_uuid ) {
 			$where[]  = 'l.site_uuid = %s';
 			$params[] = $site_uuid;
@@ -5800,35 +5915,31 @@ class AJCore_REST_API {
 			$params[] = $like;
 			$params[] = $like;
 		}
-		// Read on the LATEST row per visitor — see the self-join below — so this means "their most
-		// recent visit hasn't been closed out yet", i.e. actually still on the site right now. The
-		// DB-backed equivalent of AJOps' in-memory presenceSockets (see log_visitor_history()).
+		// Applied to the LATEST row per visitor (see the self-join below).
 		if ( $online ) {
-			$where[]  = 'l.ended_at IS NULL AND l.started_at >= %s';
-			$params[] = $stale_cutoff;
+			$where[]  = 'l.ended_at IS NULL AND l.last_seen_at >= %s';
+			$params[] = $online_cutoff;
 		}
 		$where_sql = implode( ' AND ', $where );
 
-		// Latest row per visitor_uuid (for its ip/geo/device/page) joined against aggregates
-		// (first-ever visit, total visit count, cumulative time-on-site) — a plain GROUP BY on the
-		// log table can't give both "most recent detail" and "all-time aggregate" in one pass without
-		// this self-join. total_seconds sums every past visit's duration PLUS, for a currently-online
-		// visitor (ended_at IS NULL on their latest row), how long today's visit has run so far —
-		// this is the "visit timer" that keeps climbing across repeat visits rather than resetting
-		// each time (see Visitor.totalSeconds client-side).
+		// Latest row per visitor_uuid (for its ip/geo/device/page) joined against all-time aggregates
+		// (first visit, visit count, cumulative time on site). Duration of a visit runs from
+		// started_at to ended_at, or to the last heartbeat while it is still open.
 		$sql = "SELECT l.*, agg.visits, agg.first_started_at, agg.total_seconds
 			FROM `{$log_table}` l
 			INNER JOIN (
 				SELECT visitor_uuid, MAX(id) AS latest_id, COUNT(*) AS visits, MIN(started_at) AS first_started_at,
-					SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, IF(started_at >= %s, %s, started_at)))) AS total_seconds
+					SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, last_seen_at, started_at))) AS total_seconds
 				FROM `{$log_table}`
 				GROUP BY visitor_uuid
 			) agg ON agg.visitor_uuid = l.visitor_uuid AND agg.latest_id = l.id
 			WHERE {$where_sql}
-			ORDER BY l.started_at DESC
+			ORDER BY COALESCE(l.last_seen_at, l.ended_at, l.started_at) DESC
 			LIMIT 500";
+		// wpdb::prepare() rejects a placeholder/argument count mismatch (returns null → empty list),
+		// and needs at least one placeholder — only prepare when there are arguments.
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
-		$rows = $pdb->get_results( $pdb->prepare( $sql, $params ), ARRAY_A );
+		$rows = $pdb->get_results( $params ? $pdb->prepare( $sql, $params ) : $sql, ARRAY_A );
 		$rows = is_array( $rows ) ? $rows : array();
 
 		$identities_by_uuid = array();
@@ -5903,8 +6014,8 @@ class AJCore_REST_API {
 				'last_page'             => (string) $row['last_page'],
 				'visits'                => (int) $row['visits'],
 				'first_seen'            => (string) $row['first_started_at'],
-				'last_seen'             => (string) ( $row['ended_at'] ?: $row['started_at'] ),
-				'is_online'             => empty( $row['ended_at'] ) && (string) $row['started_at'] >= $stale_cutoff,
+				'last_seen'             => (string) ( $row['ended_at'] ?: ( $row['last_seen_at'] ?: $row['started_at'] ) ),
+				'is_online'             => empty( $row['ended_at'] ) && ! empty( $row['last_seen_at'] ) && (string) $row['last_seen_at'] >= $online_cutoff,
 				// Cumulative across every visit, including how long a still-online visit has run so
 				// far — keeps climbing on a repeat visit rather than resetting to 0 each time.
 				'total_seconds'         => (int) $row['total_seconds'],
@@ -5991,6 +6102,42 @@ class AJCore_REST_API {
 		}
 
 		return rest_ensure_response( array( 'success' => true, 'deleted_rows' => $deleted_rows ) );
+	}
+
+	/** Link-target picker for the wp-admin Visitors tab: up to 8 customers and 8 leads whose
+	 *  name/email (or lead form data) matches $query. */
+	public function search_visitor_link_targets( $query ) {
+		$query = trim( sanitize_text_field( (string) $query ) );
+		$out   = array( 'customers' => array(), 'leads' => array() );
+		if ( strlen( $query ) < 2 ) {
+			return $out;
+		}
+		$pdb  = $this->get_portal_db();
+		$like = '%' . $pdb->esc_like( $query ) . '%';
+
+		$c_table = $this->portal_table( 'aj_portal_stripe_customers' );
+		if ( $this->table_exists( $pdb, $c_table ) ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$rows = $pdb->get_results( $pdb->prepare( "SELECT stripe_customer_id, name, email FROM `{$c_table}` WHERE name LIKE %s OR email LIKE %s OR stripe_customer_id LIKE %s ORDER BY name ASC LIMIT 8", $like, $like, $like ), ARRAY_A );
+			foreach ( (array) $rows as $r ) {
+				$out['customers'][] = array( 'id' => (string) $r['stripe_customer_id'], 'name' => (string) $r['name'], 'email' => (string) $r['email'] );
+			}
+		}
+
+		$l_table = $this->portal_table( 'aj_forms_leads' );
+		if ( $this->table_exists( $pdb, $l_table ) ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$rows = $pdb->get_results( $pdb->prepare( "SELECT id, lead_data FROM `{$l_table}` WHERE lead_data LIKE %s ORDER BY id DESC LIMIT 8", $like ), ARRAY_A );
+			foreach ( (array) $rows as $r ) {
+				$decoded = json_decode( (string) $r['lead_data'], true );
+				$out['leads'][] = array(
+					'id'    => (int) $r['id'],
+					'name'  => $this->extract_lead_field( $decoded, array( 'name', 'full name', 'your name' ) ),
+					'email' => $this->extract_lead_field( $decoded, array( 'email', 'email address', 'your email' ) ),
+				);
+			}
+		}
+		return $out;
 	}
 
 	/**

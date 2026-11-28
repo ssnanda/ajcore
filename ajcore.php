@@ -3,7 +3,7 @@
  * Plugin Name:       AJ Core
  * Plugin URI:        https://github.com/ssnanda/ajcore
  * Description:       A modular WordPress business toolkit for forms, payments, portals, auth, CRM, and automations.
- * Version: 0.11.60
+ * Version: 0.11.61
  * Author:            IT Spector LLC
  * Author URI:        https://itspector.com
  * Update URI:        false
@@ -18,7 +18,7 @@ if ( ! defined( 'WPINC' ) ) {
 }
 
 if ( ! defined( 'AJCORE_VERSION' ) ) {
-	define( 'AJCORE_VERSION', '0.11.60' );
+	define( 'AJCORE_VERSION', '0.11.61' );
 }
 
 if ( ! defined( 'AJCORE_PLUGIN_DIR' ) ) {
@@ -2959,6 +2959,7 @@ function ajcore_render_chat_widget() {
 		window.AJCoreChatConfig = {
 			serverUrl: <?php echo wp_json_encode( $server_url ); ?>,
 			siteUuid: <?php echo wp_json_encode( $site_uuid ); ?>,
+			visitorRestUrl: <?php echo wp_json_encode( rest_url( 'ajcore/v1/visitor/' ) ); ?>,
 			businessHoursEnabled: <?php echo wp_json_encode( '1' === (string) ( $settings['chat_business_hours_enabled'] ?? '' ) ); ?>,
 			businessHours: <?php echo wp_json_encode( (string) ( $settings['chat_business_hours'] ?? '' ) ); ?>,
 			engagePopupEnabled: <?php echo wp_json_encode( '1' === (string) ( $settings['chat_engage_popup_enabled'] ?? '1' ) ); ?>,

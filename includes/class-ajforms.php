@@ -12790,7 +12790,7 @@ class AJForms {
 		return $flat_fields;
 	}
 
-	private function get_client_ip_address() {
+	public static function get_client_ip_address() {
 		$keys = array( 'HTTP_CF_CONNECTING_IP', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_REAL_IP', 'REMOTE_ADDR' );
 
 		foreach ( $keys as $key ) {
@@ -12811,7 +12811,7 @@ class AJForms {
 		return '';
 	}
 
-	private function parse_user_agent( $user_agent ) {
+	public static function parse_user_agent( $user_agent ) {
 		$user_agent = (string) $user_agent;
 		$browser    = 'Unknown';
 		$os         = 'Unknown';

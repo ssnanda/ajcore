@@ -12467,6 +12467,8 @@ class AJForms_Admin {
 				$this->handle_file_library_actions();
 			} elseif ( 'chat' === $tab ) {
 				$this->handle_portal_chat_actions();
+			} elseif ( 'visitors' === $tab ) {
+				$this->handle_portal_visitors_actions();
 			}
 		} elseif ( 'ajforms-cp-settings' === $page ) {
 			// display_cp_settings_admin_page() aliases this page slug to
@@ -20883,7 +20885,7 @@ class AJForms_Admin {
 		if ( 'partners' === $tab && ! AJCore_Extensions::partners_enabled() ) {
 			$tab = 'dashboard';
 		}
-		$tab      = in_array( $tab, array_merge( array( 'dashboard', 'file-library', 'sync', 'event-log', 'partners', 'portal-users', 'sold-items', 'products-services', 'payments', 'billing', 'requests', 'tasks', 'customer', 'cp-settings', 'reservations', 'chat' ), array_keys( $ext_portal_tabs ) ), true ) ? $tab : 'dashboard';
+		$tab      = in_array( $tab, array_merge( array( 'dashboard', 'file-library', 'sync', 'event-log', 'partners', 'portal-users', 'sold-items', 'products-services', 'payments', 'billing', 'requests', 'tasks', 'customer', 'cp-settings', 'reservations', 'chat', 'visitors' ), array_keys( $ext_portal_tabs ) ), true ) ? $tab : 'dashboard';
 		// The old Billing and Transactions (sold-items) tabs were merged into Payments; keep old links working.
 		if ( 'billing' === $tab || 'sold-items' === $tab ) {
 			$tab = 'payments';
@@ -20907,6 +20909,7 @@ class AJForms_Admin {
 			'tasks'              => __( 'Compliance', 'ajforms' ),
 			'file-library'       => __( 'Files', 'ajforms' ),
 			'chat'               => __( 'Live Chat', 'ajforms' ),
+			'visitors'           => __( 'Visitors', 'ajforms' ),
 		);
 		if ( ! AJCore_Extensions::partners_enabled() ) {
 			unset( $tabs['partners'] );
@@ -21026,6 +21029,8 @@ class AJForms_Admin {
 				$this->display_portal_reservations_admin_tab();
 			} elseif ( 'chat' === $tab ) {
 				$this->display_portal_chat_tab();
+			} elseif ( 'visitors' === $tab ) {
+				$this->display_portal_visitors_tab();
 			} elseif ( 'cp-settings' === $tab ) {
 				$this->display_client_portal_cp_settings_tab();
 			} elseif ( isset( $ext_portal_tabs[ $tab ] ) ) {
@@ -23060,6 +23065,265 @@ class AJForms_Admin {
 			</tbody>
 		</table>
 		</div>
+		<?php
+	}
+
+	/**
+	 * Visitors tab actions (POST): link / unlink / delete. Runs the same AJCore_REST_API methods
+	 * AJOps and AJOpsiOS call, in-process, so every surface behaves identically.
+	 */
+	private function handle_portal_visitors_actions() {
+		if ( ! current_user_can( 'manage_options' ) || ! isset( $_POST['portal_visitor_action'], $_POST['visitor_uuid'] ) || ! class_exists( 'AJCore_REST_API' ) ) {
+			return;
+		}
+		check_admin_referer( 'ajcore_portal_visitor_action' );
+		$action = sanitize_key( wp_unslash( $_POST['portal_visitor_action'] ) );
+		$uuid   = sanitize_text_field( wp_unslash( $_POST['visitor_uuid'] ) );
+		$view   = isset( $_POST['visitors_view'] ) && 'live' === $_POST['visitors_view'] ? 'live' : 'history';
+		$args   = array( 'page' => 'ajforms-client-portal', 'tab' => 'visitors', 'view' => $view );
+		if ( '' === $uuid || ! in_array( $action, array( 'link', 'unlink', 'delete' ), true ) ) {
+			wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+			exit;
+		}
+
+		$rest    = new AJCore_REST_API();
+		$request = new WP_REST_Request( 'delete' === $action ? 'DELETE' : 'POST' );
+		$request->set_param( 'uuid', $uuid );
+		if ( 'link' === $action ) {
+			$request->set_param( 'stripe_customer_id', isset( $_POST['stripe_customer_id'] ) ? sanitize_text_field( wp_unslash( $_POST['stripe_customer_id'] ) ) : '' );
+			$request->set_param( 'lead_id', isset( $_POST['lead_id'] ) ? absint( $_POST['lead_id'] ) : 0 );
+			$result = $rest->link_ops_visitor_identity( $request );
+		} elseif ( 'unlink' === $action ) {
+			$result = $rest->unlink_ops_visitor_identity( $request );
+		} else {
+			$result = $rest->delete_ops_visitor( $request );
+		}
+
+		if ( is_wp_error( $result ) ) {
+			$args['portal-error'] = rawurlencode( $result->get_error_message() );
+		} else {
+			$flags = array( 'link' => 'visitor-linked', 'unlink' => 'visitor-unlinked', 'delete' => 'visitor-deleted' );
+			$args[ $flags[ $action ] ] = 1;
+		}
+		wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+		exit;
+	}
+
+	/** "1h 4m" / "3m 20s" / "45s". */
+	private function format_visit_duration( $seconds ) {
+		$seconds = max( 0, (int) $seconds );
+		if ( $seconds >= HOUR_IN_SECONDS ) {
+			return sprintf( '%dh %dm', floor( $seconds / HOUR_IN_SECONDS ), floor( ( $seconds % HOUR_IN_SECONDS ) / 60 ) );
+		}
+		if ( $seconds >= 60 ) {
+			return sprintf( '%dm %ds', floor( $seconds / 60 ), $seconds % 60 );
+		}
+		return sprintf( '%ds', $seconds );
+	}
+
+	/**
+	 * WP-admin "Visitors" tab — Live (online now, refreshes every 20s) and History, from the
+	 * same AJCore visit log AJOps and AJOpsiOS read (AJCore_REST_API::get_ops_visitor_history()).
+	 * Visits are recorded by the site widget straight into AJCore, so this works without AJOps.
+	 */
+	private function display_portal_visitors_tab() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Insufficient permissions.', 'ajforms' ) );
+		}
+		$view      = isset( $_GET['view'] ) && 'history' === $_GET['view'] ? 'history' : 'live';
+		$search    = isset( $_GET['visitor_search'] ) ? sanitize_text_field( wp_unslash( $_GET['visitor_search'] ) ) : '';
+		$link_uuid = isset( $_GET['link'] ) ? sanitize_text_field( wp_unslash( $_GET['link'] ) ) : '';
+		$link_q    = isset( $_GET['link_q'] ) ? sanitize_text_field( wp_unslash( $_GET['link_q'] ) ) : '';
+		$base_url  = add_query_arg( array( 'page' => 'ajforms-client-portal', 'tab' => 'visitors' ), admin_url( 'admin.php' ) );
+
+		$visitors     = array();
+		$online_count = 0;
+		$targets      = array( 'customers' => array(), 'leads' => array() );
+		if ( class_exists( 'AJCore_REST_API' ) ) {
+			$rest = new AJCore_REST_API();
+			$req  = new WP_REST_Request( 'GET' );
+			$req->set_param( 'online', true );
+			$res          = $rest->get_ops_visitor_history( $req );
+			$online       = $res instanceof WP_REST_Response ? (array) ( $res->get_data()['visitors'] ?? array() ) : array();
+			$online_count = count( $online );
+			if ( 'live' === $view ) {
+				$visitors = $online;
+			} else {
+				$req = new WP_REST_Request( 'GET' );
+				if ( '' !== $search ) {
+					$req->set_param( 'search', $search );
+				}
+				$res      = $rest->get_ops_visitor_history( $req );
+				$visitors = $res instanceof WP_REST_Response ? (array) ( $res->get_data()['visitors'] ?? array() ) : array();
+			}
+			if ( '' !== $link_uuid && '' !== $link_q ) {
+				$targets = $rest->search_visitor_link_targets( $link_q );
+			}
+		}
+
+		$fmt_time = function ( $utc ) {
+			return $utc ? get_date_from_gmt( $utc, 'M j, g:i a' ) : '—';
+		};
+		$page_label = function ( $url ) {
+			$parts = wp_parse_url( (string) $url );
+			if ( empty( $parts['host'] ) ) {
+				return (string) $url;
+			}
+			return preg_replace( '/^www\./', '', $parts['host'] ) . ( isset( $parts['path'] ) ? untrailingslashit( $parts['path'] ) : '' );
+		};
+		$action_form = function ( $action, $uuid, $label, $extra = array(), $confirm = '' ) use ( $view ) {
+			?>
+			<form method="post" action="<?php echo esc_url( add_query_arg( array( 'page' => 'ajforms-client-portal', 'tab' => 'visitors' ), admin_url( 'admin.php' ) ) ); ?>" style="display:inline;margin:0"<?php echo $confirm ? ' onsubmit="return confirm(' . esc_attr( wp_json_encode( $confirm ) ) . ');"' : ''; ?>>
+				<?php wp_nonce_field( 'ajcore_portal_visitor_action' ); ?>
+				<input type="hidden" name="portal_visitor_action" value="<?php echo esc_attr( $action ); ?>">
+				<input type="hidden" name="visitor_uuid" value="<?php echo esc_attr( $uuid ); ?>">
+				<input type="hidden" name="visitors_view" value="<?php echo esc_attr( $view ); ?>">
+				<?php foreach ( $extra as $k => $v ) : ?>
+					<input type="hidden" name="<?php echo esc_attr( $k ); ?>" value="<?php echo esc_attr( $v ); ?>">
+				<?php endforeach; ?>
+				<button type="submit" class="button button-small"<?php echo 'delete' === $action ? ' style="color:#b91c1c"' : ''; ?>><?php echo esc_html( $label ); ?></button>
+			</form>
+			<?php
+		};
+		?>
+		<style>
+			.ajcore-visitors-table td{font-size:13px}
+			.ajcore-visitors-table .ajv-sub{display:block;color:#64748b;font-size:12px}
+			.ajcore-visitors-table .ajv-page{display:inline-block;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+			.ajcore-visitors-table .ajv-actions{white-space:nowrap;text-align:right}
+			.ajv-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#16a34a;margin-right:6px}
+		</style>
+		<div class="ajforms-settings-card">
+			<div class="ajcore-portal-users-toolbar" style="margin-top:0">
+				<a class="button <?php echo 'live' === $view ? 'button-primary' : ''; ?>" href="<?php echo esc_url( add_query_arg( 'view', 'live', $base_url ) ); ?>"><?php echo esc_html( sprintf( __( 'Live (%d)', 'ajforms' ), $online_count ) ); ?></a>
+				<a class="button <?php echo 'history' === $view ? 'button-primary' : ''; ?>" href="<?php echo esc_url( add_query_arg( 'view', 'history', $base_url ) ); ?>"><?php esc_html_e( 'History', 'ajforms' ); ?></a>
+				<?php if ( 'history' === $view ) : ?>
+					<form method="get">
+						<input type="hidden" name="page" value="ajforms-client-portal">
+						<input type="hidden" name="tab" value="visitors">
+						<input type="hidden" name="view" value="history">
+						<input type="search" name="visitor_search" value="<?php echo esc_attr( $search ); ?>" placeholder="<?php esc_attr_e( 'IP or visitor ID', 'ajforms' ); ?>">
+						<button type="submit" class="button"><?php esc_html_e( 'Search', 'ajforms' ); ?></button>
+					</form>
+				<?php endif; ?>
+				<span class="ajcore-toolbar-spacer"></span>
+				<span style="color:#64748b;font-size:12px"><?php echo esc_html( sprintf( __( '%d shown', 'ajforms' ), count( $visitors ) ) ); ?><?php echo 'live' === $view ? ' · ' . esc_html__( 'refreshes every 20s', 'ajforms' ) : ''; ?></span>
+			</div>
+
+			<?php foreach ( array( 'visitor-linked' => __( 'Visitor linked.', 'ajforms' ), 'visitor-unlinked' => __( 'Visitor unlinked.', 'ajforms' ), 'visitor-deleted' => __( 'Visitor history deleted.', 'ajforms' ) ) as $flag => $msg ) : ?>
+				<?php if ( isset( $_GET[ $flag ] ) ) : ?>
+					<div class="notice notice-success is-dismissible inline"><p><?php echo esc_html( $msg ); ?></p></div>
+				<?php endif; ?>
+			<?php endforeach; ?>
+			<?php if ( isset( $_GET['portal-error'] ) ) : ?>
+				<div class="notice notice-error is-dismissible inline"><p><?php echo esc_html( sanitize_text_field( wp_unslash( $_GET['portal-error'] ) ) ); ?></p></div>
+			<?php endif; ?>
+
+			<?php if ( '' !== $link_uuid ) : ?>
+				<div class="ajcore-filter-bar" style="margin:0 0 12px">
+					<form method="get" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0;padding:0;border:0;box-shadow:none">
+						<input type="hidden" name="page" value="ajforms-client-portal">
+						<input type="hidden" name="tab" value="visitors">
+						<input type="hidden" name="view" value="<?php echo esc_attr( $view ); ?>">
+						<input type="hidden" name="link" value="<?php echo esc_attr( $link_uuid ); ?>">
+						<strong><?php echo esc_html( sprintf( __( 'Link %s to', 'ajforms' ), substr( $link_uuid, 0, 8 ) ) ); ?></strong>
+						<input type="search" name="link_q" value="<?php echo esc_attr( $link_q ); ?>" placeholder="<?php esc_attr_e( 'Customer or lead name / email', 'ajforms' ); ?>" style="min-width:260px" autofocus>
+						<button type="submit" class="button"><?php esc_html_e( 'Find', 'ajforms' ); ?></button>
+						<a class="button-link" href="<?php echo esc_url( add_query_arg( 'view', $view, $base_url ) ); ?>"><?php esc_html_e( 'Cancel', 'ajforms' ); ?></a>
+					</form>
+					<?php if ( '' !== $link_q ) : ?>
+						<table class="widefat striped" style="margin-top:10px">
+							<tbody>
+							<?php foreach ( $targets['customers'] as $c ) : ?>
+								<tr><td><span class="ajcore-status-pill active"><?php esc_html_e( 'Customer', 'ajforms' ); ?></span></td><td><?php echo esc_html( $c['name'] ?: $c['id'] ); ?></td><td><?php echo esc_html( $c['email'] ); ?></td><td class="ajv-actions"><?php $action_form( 'link', $link_uuid, __( 'Link', 'ajforms' ), array( 'stripe_customer_id' => $c['id'] ) ); ?></td></tr>
+							<?php endforeach; ?>
+							<?php foreach ( $targets['leads'] as $l ) : ?>
+								<tr><td><span class="ajcore-status-pill"><?php esc_html_e( 'Lead', 'ajforms' ); ?></span></td><td><?php echo esc_html( $l['name'] ?: '#' . $l['id'] ); ?></td><td><?php echo esc_html( $l['email'] ); ?></td><td class="ajv-actions"><?php $action_form( 'link', $link_uuid, __( 'Link', 'ajforms' ), array( 'lead_id' => $l['id'] ) ); ?></td></tr>
+							<?php endforeach; ?>
+							<?php if ( ! $targets['customers'] && ! $targets['leads'] ) : ?>
+								<tr><td colspan="4"><?php esc_html_e( 'No matches.', 'ajforms' ); ?></td></tr>
+							<?php endif; ?>
+							</tbody>
+						</table>
+					<?php endif; ?>
+				</div>
+			<?php endif; ?>
+
+			<div id="ajcore-visitors-body">
+			<table class="widefat striped ajcore-visitors-table">
+				<thead><tr>
+					<th><?php esc_html_e( 'Visitor', 'ajforms' ); ?></th>
+					<th><?php esc_html_e( 'Last seen', 'ajforms' ); ?></th>
+					<th><?php esc_html_e( 'Visits', 'ajforms' ); ?></th>
+					<th><?php esc_html_e( 'Time on site', 'ajforms' ); ?></th>
+					<th><?php esc_html_e( 'Location', 'ajforms' ); ?></th>
+					<th><?php esc_html_e( 'Device', 'ajforms' ); ?></th>
+					<th><?php esc_html_e( 'Last page', 'ajforms' ); ?></th>
+					<th></th>
+				</tr></thead>
+				<tbody>
+				<?php if ( ! $visitors ) : ?>
+					<tr><td colspan="8"><?php echo esc_html( 'live' === $view ? __( 'Nobody on your sites right now.', 'ajforms' ) : __( 'No visits recorded yet.', 'ajforms' ) ); ?></td></tr>
+				<?php endif; ?>
+				<?php foreach ( $visitors as $v ) : ?>
+					<?php
+					$uuid        = (string) $v['visitor_uuid'];
+					$linked_name = $v['linked_customer_name'] ?: $v['linked_lead_name'];
+					$is_linked   = '' !== (string) $v['linked_stripe_customer_id'] || ! empty( $v['linked_lead_id'] );
+					$location    = implode( ', ', array_filter( array( $v['city'], $v['region'], $v['country'] ) ) );
+					$device      = implode( ' · ', array_filter( array( $v['browser'], $v['os'] ) ) );
+					?>
+					<tr>
+						<td>
+							<?php if ( ! empty( $v['is_online'] ) ) : ?><span class="ajv-dot" title="<?php esc_attr_e( 'Online', 'ajforms' ); ?>"></span><?php endif; ?>
+							<?php if ( $is_linked ) : ?>
+								<strong><?php echo esc_html( $linked_name ?: __( '(linked)', 'ajforms' ) ); ?></strong>
+								<span class="ajcore-status-pill <?php echo $v['linked_stripe_customer_id'] ? 'active' : ''; ?>"><?php echo esc_html( $v['linked_stripe_customer_id'] ? __( 'Customer', 'ajforms' ) : __( 'Lead', 'ajforms' ) ); ?></span>
+							<?php else : ?>
+								<code><?php echo esc_html( substr( $uuid, 0, 8 ) ); ?></code>
+							<?php endif; ?>
+							<span class="ajv-sub"><?php echo esc_html( $v['ip_address'] ?: '—' ); ?></span>
+						</td>
+						<td><?php echo esc_html( $fmt_time( $v['last_seen'] ) ); ?><span class="ajv-sub"><?php echo esc_html( sprintf( __( 'first %s', 'ajforms' ), $fmt_time( $v['first_seen'] ) ) ); ?></span></td>
+						<td><?php echo esc_html( (int) $v['visits'] ); ?></td>
+						<td><?php echo esc_html( $this->format_visit_duration( $v['total_seconds'] ) ); ?></td>
+						<td><?php echo esc_html( $location ?: '—' ); ?></td>
+						<td><?php echo esc_html( $device ?: '—' ); ?><?php if ( $v['device_type'] ) : ?><span class="ajv-sub"><?php echo esc_html( ucfirst( $v['device_type'] ) ); ?></span><?php endif; ?></td>
+						<td><?php if ( $v['last_page'] ) : ?><a class="ajv-page" href="<?php echo esc_url( $v['last_page'] ); ?>" target="_blank" rel="noopener" title="<?php echo esc_attr( $v['last_page'] ); ?>"><?php echo esc_html( $page_label( $v['last_page'] ) ); ?></a><?php else : ?>—<?php endif; ?></td>
+						<td class="ajv-actions">
+							<?php if ( $is_linked ) : ?>
+								<?php $action_form( 'unlink', $uuid, __( 'Unlink', 'ajforms' ) ); ?>
+							<?php else : ?>
+								<a class="button button-small" href="<?php echo esc_url( add_query_arg( array( 'view' => $view, 'link' => $uuid ), $base_url ) ); ?>"><?php esc_html_e( 'Link', 'ajforms' ); ?></a>
+							<?php endif; ?>
+							<?php $action_form( 'delete', $uuid, __( 'Delete', 'ajforms' ), array(), __( "Permanently delete this visitor's history? Linked leads/customers are kept.", 'ajforms' ) ); ?>
+						</td>
+					</tr>
+				<?php endforeach; ?>
+				</tbody>
+			</table>
+			</div>
+		</div>
+		<?php if ( 'live' === $view && '' === $link_uuid ) : ?>
+		<script>
+		(function () {
+			// Live view: re-fetch this page every 20s and swap the table + Live count in place.
+			setInterval(function () {
+				if (document.visibilityState !== 'visible') return;
+				fetch(window.location.href, { credentials: 'same-origin' }).then(function (r) { return r.ok ? r.text() : null; }).then(function (html) {
+					if (!html) return;
+					var doc = new DOMParser().parseFromString(html, 'text/html');
+					var next = doc.getElementById('ajcore-visitors-body');
+					var cur = document.getElementById('ajcore-visitors-body');
+					if (next && cur) cur.innerHTML = next.innerHTML;
+					var nextBtn = doc.querySelector('.ajcore-portal-users-toolbar .button-primary');
+					var curBtn = document.querySelector('.ajcore-portal-users-toolbar .button-primary');
+					if (nextBtn && curBtn) curBtn.textContent = nextBtn.textContent;
+				}).catch(function () {});
+			}, 20000);
+		})();
+		</script>
+		<?php endif; ?>
 		<?php
 	}
 

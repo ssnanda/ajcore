@@ -433,9 +433,83 @@
 	// of always showing "Thanks!" the instant it's clicked, regardless of what happened server-side.
 	var identifyAckHandler = null;
 
+	// ── Visit recording (AJCore is the system of record) ─────────────────────
+	// Posts straight to this WordPress site's REST API, so visits are recorded whether or not the
+	// AJOps socket below is reachable: open on load (continues the visit if this browser was here in
+	// the last 30 min), a heartbeat while the page is open, and a beacon on leave. See
+	// AJCore_REST_API::visitor_open() for the server side. onVisit receives { id, visits,
+	// totalSeconds } each time a visit row is opened or reopened.
+	function startVisitTracking(onVisit) {
+		var base = config.visitorRestUrl;
+		if (!base || !window.fetch) return;
+		var visitId = 0;
+		var opening = false;
+
+		function post(path, body, keepalive) {
+			return fetch(base + path, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+				credentials: "omit",
+				keepalive: !!keepalive
+			}).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; });
+		}
+
+		function open() {
+			if (opening) return;
+			opening = true;
+			post("open", { visitor_uuid: visitorUuid, page: window.location.href, referrer: document.referrer || "" }).then(function (d) {
+				opening = false;
+				if (!d || !d.id) return;
+				visitId = d.id;
+				onVisit({ id: d.id, visits: Number(d.visits) || 1, totalSeconds: Number(d.total_seconds) || 0 });
+			});
+		}
+
+		function ping() {
+			if (!visitId) { open(); return; }
+			post("ping", { id: visitId, visitor_uuid: visitorUuid }).then(function (d) {
+				if (d && d.gone) { visitId = 0; open(); }
+			});
+		}
+
+		function leave() {
+			if (!visitId) return;
+			var body = { id: visitId, visitor_uuid: visitorUuid };
+			try {
+				if (navigator.sendBeacon && navigator.sendBeacon(base + "leave", new Blob([JSON.stringify(body)], { type: "application/json" }))) return;
+			} catch (e) { /* fall through to fetch */ }
+			post("leave", body, true);
+		}
+
+		open();
+		setInterval(ping, 45000);
+		window.addEventListener("pagehide", leave);
+		// Back/forward cache restore, or returning to a backgrounded tab: resume right away.
+		window.addEventListener("pageshow", function (e) { if (e.persisted) ping(); });
+		document.addEventListener("visibilitychange", function () {
+			if (document.visibilityState === "visible") ping();
+		});
+	}
+
 	function startPresence(handleOpenChat) {
 		var presenceWs = null;
 		var reconnectTimer = null;
+		var currentVisit = null;
+
+		// Tells AJOps which AJCore visit row this socket belongs to (so it can add city/region and
+		// show visit totals in Live Monitor). Re-sent on every reconnect.
+		function sendVisitLog() {
+			if (currentVisit && presenceWs && presenceWs.readyState === WebSocket.OPEN) {
+				presenceWs.send(JSON.stringify({ type: "visit_log", visitId: currentVisit.id, visits: currentVisit.visits, totalSeconds: currentVisit.totalSeconds }));
+			}
+		}
+
+		startVisitTracking(function (visit) {
+			currentVisit = visit;
+			handleVisitStats(visit.totalSeconds);
+			sendVisitLog();
+		});
 
 		sendIdentify = function (info) {
 			if (presenceWs && presenceWs.readyState === WebSocket.OPEN) {
@@ -469,6 +543,7 @@
 				scheduleReconnect();
 				return;
 			}
+			presenceWs.onopen = sendVisitLog;
 			presenceWs.onmessage = function (event) {
 				var payload;
 				try { payload = JSON.parse(event.data); } catch (e) { return; }
@@ -483,8 +558,6 @@
 					var handler = identifyAckHandler;
 					identifyAckHandler = null;
 					handler(!!payload.success);
-				} else if (payload && payload.type === "visit_stats") {
-					handleVisitStats(Number(payload.totalSeconds) || 0);
 				}
 			};
 			presenceWs.onclose = function () {

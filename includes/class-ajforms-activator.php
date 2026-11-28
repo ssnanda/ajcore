@@ -973,11 +973,13 @@ class AJForms_Activator {
 			page_views int(10) unsigned DEFAULT 1 NOT NULL,
 			started_at datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
 			ended_at datetime NULL,
+			last_seen_at datetime NULL,
 			PRIMARY KEY  (id),
 			KEY site_uuid (site_uuid),
 			KEY visitor_uuid (visitor_uuid),
 			KEY ip_address (ip_address),
-			KEY started_at (started_at)
+			KEY started_at (started_at),
+			KEY last_seen_at (last_seen_at)
 		) $charset_collate;
 
 		CREATE TABLE $table_visitor_identities (
@@ -2142,8 +2144,8 @@ class AJForms_Activator {
 	}
 
 	/**
-	 * Durable "Visitor History" log — one row per Live Monitor presence session (see AJOps'
-	 * server.js presenceSockets), written when that presence socket disconnects, plus a separate
+	 * Durable "Visitor History" log — one row per visit (browsing session), written by the visitor's
+	 * browser straight to AJCore (see AJCore_REST_API::visitor_open()), plus a separate
 	 * identities table mapping a visitor_uuid to a linked Lead/Customer ONCE, independent of any
 	 * individual visit row, so every past AND future row for that visitor shows the link without
 	 * having to backfill history each time staff identify who a visitor was.
@@ -2169,11 +2171,13 @@ class AJForms_Activator {
 			page_views int(10) unsigned DEFAULT 1 NOT NULL,
 			started_at datetime DEFAULT CURRENT_TIMESTAMP NOT NULL,
 			ended_at datetime NULL,
+			last_seen_at datetime NULL,
 			PRIMARY KEY  (id),
 			KEY site_uuid (site_uuid),
 			KEY visitor_uuid (visitor_uuid),
 			KEY ip_address (ip_address),
-			KEY started_at (started_at)
+			KEY started_at (started_at),
+			KEY last_seen_at (last_seen_at)
 		) {$charset_collate}" );
 
 		$pdb->query( "CREATE TABLE IF NOT EXISTS {$table_identities} (
