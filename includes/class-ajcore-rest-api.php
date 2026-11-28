@@ -5713,6 +5713,7 @@ class AJCore_REST_API {
 		$agg = $pdb->get_row( $pdb->prepare(
 			"SELECT COUNT(*) AS visits, SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, IF(started_at >= %s, %s, started_at)))) AS total_seconds
 			FROM `{$table}` WHERE visitor_uuid = %s",
+			gmdate( 'Y-m-d H:i:s', time() - 6 * HOUR_IN_SECONDS ),
 			gmdate( 'Y-m-d H:i:s' ),
 			$visitor_uuid
 		), ARRAY_A );
@@ -5819,7 +5820,7 @@ class AJCore_REST_API {
 			FROM `{$log_table}` l
 			INNER JOIN (
 				SELECT visitor_uuid, MAX(id) AS latest_id, COUNT(*) AS visits, MIN(started_at) AS first_started_at,
-					SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, %s))) AS total_seconds
+					SUM(TIMESTAMPDIFF(SECOND, started_at, COALESCE(ended_at, IF(started_at >= %s, %s, started_at)))) AS total_seconds
 				FROM `{$log_table}`
 				GROUP BY visitor_uuid
 			) agg ON agg.visitor_uuid = l.visitor_uuid AND agg.latest_id = l.id
