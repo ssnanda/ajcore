@@ -8836,7 +8836,7 @@ class AJCore_REST_API {
 					'isPinned'   => (bool) $row['is_pinned'],
 					'isArchived' => (bool) $row['is_archived'],
 					'isDeleted'  => (bool) $row['is_deleted'],
-					'queue'      => in_array( $row['queue'], array( 'ai', 'human' ), true ) ? $row['queue'] : 'ai',
+					'queue'      => in_array( $row['queue'], array( 'ai', 'human', 'spam' ), true ) ? $row['queue'] : 'ai',
 				);
 			}
 		}
@@ -8874,7 +8874,8 @@ class AJCore_REST_API {
 		if ( null !== $is_pinned )   { $data['is_pinned']   = $is_pinned   ? 1 : 0; $formats[] = '%d'; }
 		if ( null !== $is_archived ) { $data['is_archived'] = $is_archived ? 1 : 0; $formats[] = '%d'; }
 		if ( null !== $is_deleted )  { $data['is_deleted']  = $is_deleted  ? 1 : 0; $formats[] = '%d'; }
-		if ( null !== $queue && in_array( $queue, array( 'ai', 'human' ), true ) ) { $data['queue'] = $queue; $formats[] = '%s'; }
+		// 'spam': set by AJOps when AJMCP's pre-AI filter flags the conversation (AJPhone Spam tab).
+		if ( null !== $queue && in_array( $queue, array( 'ai', 'human', 'spam' ), true ) ) { $data['queue'] = $queue; $formats[] = '%s'; }
 
 		$columns      = array_keys( $data );
 		$column_sql   = implode( ', ', array_map( static function ( $col ) { return "`{$col}`"; }, $columns ) );
