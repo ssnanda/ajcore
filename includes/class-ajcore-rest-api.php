@@ -8605,6 +8605,7 @@ class AJCore_REST_API {
 			'lead_auto_outreach_account_key'     => (string) get_option( 'ajcore_lead_auto_outreach_account_key', '' ),
 			'lead_auto_outreach_template'        => (string) get_option( 'ajcore_lead_auto_outreach_template', '' ),
 			'lead_auto_outreach_sites'           => (string) get_option( 'ajcore_lead_auto_outreach_sites', '' ),
+			'lead_auto_outreach_logs'            => (string) get_option( 'ajcore_lead_auto_outreach_logs', '[]' ),
 			'service_purchase_welcome_enabled'     => (string) get_option( 'ajcore_service_purchase_welcome_enabled', '0' ),
 			'service_purchase_welcome_from_number' => (string) get_option( 'ajcore_service_purchase_welcome_from_number', '' ),
 			'service_purchase_welcome_account_key' => (string) get_option( 'ajcore_service_purchase_welcome_account_key', '' ),
@@ -8722,6 +8723,13 @@ class AJCore_REST_API {
 			$sites_raw = (string) $sites_raw;
 			if ( '' === $sites_raw || null !== json_decode( $sites_raw, true ) ) {
 				update_option( 'ajcore_lead_auto_outreach_sites', $sites_raw, false );
+			}
+		}
+		if ( $request->has_param( 'lead_auto_outreach_logs' ) ) {
+			$logs_raw = (string) $request->get_param( 'lead_auto_outreach_logs' );
+			$logs = json_decode( $logs_raw, true );
+			if ( is_array( $logs ) ) {
+				update_option( 'ajcore_lead_auto_outreach_logs', wp_json_encode( array_slice( $logs, 0, 25 ) ), false );
 			}
 		}
 
