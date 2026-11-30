@@ -8171,7 +8171,52 @@ class AJCore_REST_API {
 		return $date ? $date->format( 'Y-m-d\TH:i:s\Z' ) : '';
 	}
 
-	private function format_lead_row( $row, $customers_by_id = array() ) {
+	/**
+	 * For leads sitting in a terminal status (Customer / Future Follow-Up / Lost), the last linear
+	 * stage each left — the newest history entry whose status_before is a linear stage. Since
+	 * the lead is terminal now, that exit went into a terminal status (also covers terminal →
+	 * terminal moves like Future Follow-Up → Lost). Same-status entries (notes, follow-up date
+	 * edits) are skipped. One query for all rows. Lets AJOps draw the full pipeline for closed
+	 * leads and reopen to the right stage.
+	 *
+	 * @return array<int,string> lead_id => prior stage.
+	 */
+	private function get_lead_prior_stages( $rows ) {
+		$terminal = array( 'customer', 'future_follow_up', 'lost' );
+		$current  = array();
+		foreach ( (array) $rows as $r ) {
+			$st = isset( $r['lead_status'] ) ? (string) $r['lead_status'] : '';
+			if ( in_array( $st, $terminal, true ) ) {
+				$current[ (int) $r['id'] ] = $st;
+			}
+		}
+		if ( empty( $current ) ) {
+			return array();
+		}
+		$db           = function_exists( 'ajcore_get_leads_db' ) ? ajcore_get_leads_db() : $this->get_portal_db();
+		$table        = $db->prefix . 'aj_forms_lead_status_history';
+		$ids          = array_keys( $current );
+		$placeholders = implode( ',', array_fill( 0, count( $ids ), '%d' ) );
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$hist = $db->get_results( $db->prepare( "SELECT lead_id, status_before, status_after FROM `{$table}` WHERE lead_id IN ({$placeholders}) AND status_before <> '' AND status_before <> status_after ORDER BY created_at DESC, id DESC", $ids ), ARRAY_A );
+		$out = array();
+		foreach ( (array) $hist as $h ) {
+			$lid = (int) $h['lead_id'];
+			if ( isset( $out[ $lid ] ) || ! isset( $current[ $lid ] ) ) {
+				continue;
+			}
+			$before = (string) $h['status_before'];
+			if ( ! in_array( $before, $terminal, true ) ) {
+				$out[ $lid ] = $before;
+			}
+		}
+		return $out;
+	}
+
+	private function format_lead_row( $row, $customers_by_id = array(), $prior_stages = null ) {
+		if ( null === $prior_stages ) {
+			$prior_stages = $this->get_lead_prior_stages( array( $row ) );
+		}
 		$decoded    = json_decode( isset( $row['lead_data'] ) ? (string) $row['lead_data'] : '{}', true );
 		$meta       = isset( $decoded['_meta'] ) && is_array( $decoded['_meta'] ) ? $decoded['_meta'] : array();
 		$source_val = $this->extract_lead_field( $decoded, array( 'source' ) );
@@ -8221,6 +8266,7 @@ class AJCore_REST_API {
 			'site_uuid'           => $site_uuid,
 			'site_label'          => $this->get_site_label( $site_uuid ),
 			'lead_pipeline_stages' => $this->get_lead_pipeline_stages_for_row( $site_uuid ),
+			'lead_prior_status'    => isset( $prior_stages[ (int) $row['id'] ] ) ? $prior_stages[ (int) $row['id'] ] : '',
 		);
 	}
 
@@ -8373,9 +8419,10 @@ class AJCore_REST_API {
 			}
 		}
 
-		$leads = array();
+		$prior_stages = $this->get_lead_prior_stages( $rows );
+		$leads        = array();
 		foreach ( (array) $rows as $row ) {
-			$lead               = $this->format_lead_row( $row, $customers_by_id );
+			$lead               = $this->format_lead_row( $row, $customers_by_id, $prior_stages );
 			$lead['notes_list'] = isset( $notes_by_lead[ (int) $row['id'] ] ) ? $notes_by_lead[ (int) $row['id'] ] : array();
 			$leads[]            = $lead;
 		}
