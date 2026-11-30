@@ -287,6 +287,7 @@ class AJCore_REST_API {
 					'notes'   => array( 'required' => false, 'sanitize_callback' => 'sanitize_textarea_field' ),
 					'status'  => array( 'required' => false, 'sanitize_callback' => 'sanitize_key' ),
 					'site_uuid' => array( 'required' => false, 'sanitize_callback' => 'sanitize_text_field' ),
+					'assigned_user_id' => array( 'required' => false, 'sanitize_callback' => 'absint' ),
 				),
 			)
 		);
@@ -652,6 +653,10 @@ class AJCore_REST_API {
 			'/ops/tasks' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_tasks', 'permission' => 'can_manage_ops_api', 'args' => $read_args ),
 			'/ops/requests' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_service_requests', 'permission' => 'can_manage_ops_api', 'args' => $read_args ),
 			'/ops/requests/(?P<id>\d+)' => array( 'methods' => 'POST', 'callback' => 'update_ops_service_request', 'permission' => 'can_manage_ops_api' ),
+			// Default assignees for AJOps Requests / Leads (Settings-level; see apply_default_assignee()).
+			'/ops/assignment-defaults' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_assignment_defaults', 'permission' => 'can_manage_ops_api' ),
+			'/ops/assignment-defaults/save' => array( 'methods' => 'POST', 'callback' => 'save_ops_assignment_default', 'permission' => 'can_manage_ops_api' ),
+			'/ops/assignment-defaults/backfill' => array( 'methods' => 'POST', 'callback' => 'backfill_ops_assignment_default', 'permission' => 'can_manage_ops_api' ),
 			'/ops/requests/(?P<id>\d+)/quick-action' => array( 'methods' => 'POST', 'callback' => 'apply_ops_service_request_quick_action', 'permission' => 'can_manage_ops_api' ),
 			'/ops/requests/(?P<id>\d+)/notify' => array( 'methods' => 'POST', 'callback' => 'notify_ops_service_request_status', 'permission' => 'can_manage_ops_api' ),
 			'/ops/requests/(?P<id>\d+)/history' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_service_request_history', 'permission' => 'can_manage_ops_api' ),
@@ -2610,6 +2615,7 @@ class AJCore_REST_API {
 	}
 
 	public function get_ops_service_requests( WP_REST_Request $request ) {
+		$this->apply_default_assignee( 'requests' );
 		$pdb         = $this->get_portal_db();
 		$t_sr        = $this->portal_table( 'aj_portal_service_requests' );
 		$t_customers = $this->portal_table( 'aj_portal_stripe_customers' );
@@ -8073,6 +8079,17 @@ class AJCore_REST_API {
 			$updated_any              = true;
 		}
 
+		// Assignee: a top-level column like site_uuid (0 = unassigned). Users are the master site's staff.
+		if ( null !== $request->get_param( 'assigned_user_id' ) && $this->has_assignee_column( $wpdb, $leads_table ) ) {
+			$assignee = absint( $request->get_param( 'assigned_user_id' ) );
+			if ( $assignee && ! get_userdata( $assignee ) ) {
+				return new WP_Error( 'ajcore_invalid_assignee', __( 'Unknown staff member.', 'ajforms' ), array( 'status' => 400 ) );
+			}
+			$update_data['assigned_user_id'] = $assignee;
+			$update_format[]                 = '%d';
+			$updated_any                     = true;
+		}
+
 		if ( ! $updated_any ) {
 			return new WP_Error( 'ajcore_no_lead_fields', __( 'No editable fields were provided.', 'ajforms' ), array( 'status' => 400 ) );
 		}
@@ -8268,6 +8285,8 @@ class AJCore_REST_API {
 			'site_label'          => $this->get_site_label( $site_uuid ),
 			'lead_pipeline_stages' => $this->get_lead_pipeline_stages_for_row( $site_uuid ),
 			'lead_prior_status'    => isset( $prior_stages[ (int) $row['id'] ] ) ? $prior_stages[ (int) $row['id'] ] : '',
+			'assigned_user_id'     => isset( $row['assigned_user_id'] ) ? (int) $row['assigned_user_id'] : 0,
+			'assigned_user_name'   => ! empty( $row['assigned_user_id'] ) ? $this->assignee_display_name( (int) $row['assigned_user_id'] ) : '',
 		);
 	}
 
@@ -8353,6 +8372,7 @@ class AJCore_REST_API {
 	public function get_ops_leads( WP_REST_Request $request ) {
 		$wpdb        = $this->get_portal_db();
 		$leads_table = $wpdb->prefix . 'aj_forms_leads';
+		$this->apply_default_assignee( 'leads' );
 		$per_page    = min( 2000, max( 1, absint( $request->get_param( 'per_page' ) ) ) );
 		$search      = sanitize_text_field( (string) $request->get_param( 'search' ) );
 
@@ -8368,11 +8388,13 @@ class AJCore_REST_API {
 		}
 		$params[] = $per_page;
 
+		$assignee_select = $this->has_assignee_column( $wpdb, $leads_table ) ? ', l.assigned_user_id' : '';
+
 		// form_title is stored on the lead row itself (stamped at insert) — the forms table is
 		// per-site/local, so a JOIN can't resolve titles for leads captured on other sites.
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				"SELECT l.id, l.form_id, l.form_title, l.lead_data, l.status, l.lead_status, l.lead_follow_up_at, l.ip_address, l.source_url, l.user_agent, l.created_at, l.updated_at, l.site_uuid, l.stripe_customer_id, l.merged_into_lead_id
+				"SELECT l.id, l.form_id, l.form_title, l.lead_data, l.status, l.lead_status, l.lead_follow_up_at, l.ip_address, l.source_url, l.user_agent, l.created_at, l.updated_at, l.site_uuid, l.stripe_customer_id, l.merged_into_lead_id{$assignee_select}
 				 FROM `{$leads_table}` l
 				 WHERE {$where}
 				 ORDER BY l.created_at DESC, l.id DESC
@@ -9372,21 +9394,28 @@ class AJCore_REST_API {
 			),
 		);
 
-		$result = $wpdb->insert(
-			$table,
-			array(
-				'form_id'     => 0,
-				'lead_data'   => wp_json_encode( $lead_data ),
-				'status'      => $status,
-				'lead_status' => 'new',
-				'ip_address'  => '',
-				'source_url'  => '',
-				'user_agent'  => 'api',
-				'site_uuid'   => $site_uuid,
-				'created_at'  => current_time( 'mysql' ),
-			),
-			array( '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
+		// Assignee: explicit (e.g. AadOS sends Dyuti), else the saved default for new leads, else unassigned.
+		$insert_row = array(
+			'form_id'     => 0,
+			'lead_data'   => wp_json_encode( $lead_data ),
+			'status'      => $status,
+			'lead_status' => 'new',
+			'ip_address'  => '',
+			'source_url'  => '',
+			'user_agent'  => 'api',
+			'site_uuid'   => $site_uuid,
+			'created_at'  => current_time( 'mysql' ),
 		);
+		$insert_format = array( '%d', '%s', '%s', '%s', '%s', '%s', '%s', '%s', '%s' );
+		if ( $this->has_assignee_column( $wpdb, $table ) ) {
+			$assignee = absint( $request->get_param( 'assigned_user_id' ) );
+			if ( $assignee && ! get_userdata( $assignee ) ) {
+				return new WP_Error( 'ajcore_invalid_assignee', __( 'Unknown staff member.', 'ajforms' ), array( 'status' => 400 ) );
+			}
+			$insert_row['assigned_user_id'] = $assignee ? $assignee : (int) get_option( 'ajcore_default_assignee_leads', 0 );
+			$insert_format[]                = '%d';
+		}
+		$result = $wpdb->insert( $table, $insert_row, $insert_format );
 
 		if ( ! $result ) {
 			return new WP_Error( 'ajcore_lead_create_failed', __( 'Failed to create lead.', 'ajforms' ), array( 'status' => 500 ) );
@@ -9399,6 +9428,102 @@ class AJCore_REST_API {
 		$lead      = $this->format_lead_row( $fresh_row, $this->get_customers_by_id_for_leads( array( $fresh_row ) ) );
 
 		return rest_ensure_response( array( 'success' => true, 'lead' => $lead ) );
+	}
+
+	// ── Default assignees (AJOps Requests / Leads) ─────────────────────────────
+	// Leads and requests are written by whichever site captured them (shared tables), and WordPress options are
+	// per site, so the master applies its saved default when AJOps loads a list: rows created after the default
+	// was saved and still unassigned get it. A watermark id makes this run once per row, so a row someone later
+	// sets back to "Unassigned" stays unassigned. Options: ajcore_default_assignee_{kind}, …_{kind}_after_id.
+
+	private function assignee_table( $kind ) {
+		$pdb = $this->get_portal_db();
+		return 'leads' === $kind ? array( $pdb, $pdb->prefix . 'aj_forms_leads' ) : array( $pdb, $this->portal_table( 'aj_portal_service_requests' ) );
+	}
+
+	/** Column exists on this DB (the schema guard may not have run yet on an install). Cached per request. */
+	private function has_assignee_column( $db, $table ) {
+		static $cache = array();
+		if ( ! isset( $cache[ $table ] ) ) {
+			$cache[ $table ] = (bool) $db->get_var( "SHOW COLUMNS FROM `{$table}` LIKE 'assigned_user_id'" );
+		}
+		return $cache[ $table ];
+	}
+
+	private function assignee_display_name( $user_id ) {
+		$user = get_userdata( (int) $user_id );
+		return $user ? (string) $user->display_name : '';
+	}
+
+	private function apply_default_assignee( $kind ) {
+		$user_id = (int) get_option( "ajcore_default_assignee_{$kind}", 0 );
+		if ( $user_id <= 0 ) {
+			return;
+		}
+		list( $db, $table ) = $this->assignee_table( $kind );
+		if ( ! $this->has_assignee_column( $db, $table ) ) {
+			return;
+		}
+		$after = (int) get_option( "ajcore_default_assignee_{$kind}_after_id", 0 );
+		$max   = (int) $db->get_var( "SELECT MAX(id) FROM `{$table}`" );
+		if ( $max <= $after ) {
+			return;
+		}
+		$db->query( $db->prepare( "UPDATE `{$table}` SET assigned_user_id = %d WHERE assigned_user_id = 0 AND id > %d AND id <= %d", $user_id, $after, $max ) );
+		update_option( "ajcore_default_assignee_{$kind}_after_id", $max, false );
+	}
+
+	private function assignment_kind( WP_REST_Request $request ) {
+		$kind = sanitize_key( (string) $request->get_param( 'kind' ) );
+		return in_array( $kind, array( 'requests', 'leads' ), true ) ? $kind : '';
+	}
+
+	public function get_ops_assignment_defaults( WP_REST_Request $request ) {
+		$out = array();
+		foreach ( array( 'requests', 'leads' ) as $kind ) {
+			list( $db, $table ) = $this->assignee_table( $kind );
+			$ready      = $this->has_assignee_column( $db, $table );
+			$out[ $kind ] = array(
+				'user_id'    => (int) get_option( "ajcore_default_assignee_{$kind}", 0 ),
+				'unassigned' => $ready ? (int) $db->get_var( "SELECT COUNT(*) FROM `{$table}` WHERE assigned_user_id = 0" ) : 0,
+				'ready'      => $ready,
+			);
+		}
+		return rest_ensure_response( $out );
+	}
+
+	/** Save the default for new rows. Existing rows are untouched (that is the separate backfill). */
+	public function save_ops_assignment_default( WP_REST_Request $request ) {
+		$kind = $this->assignment_kind( $request );
+		if ( '' === $kind ) {
+			return new WP_Error( 'ajcore_invalid_kind', 'kind must be requests or leads.', array( 'status' => 400 ) );
+		}
+		$user_id = absint( $request->get_param( 'user_id' ) );
+		if ( $user_id && ! get_userdata( $user_id ) ) {
+			return new WP_Error( 'ajcore_invalid_assignee', __( 'Unknown staff member.', 'ajforms' ), array( 'status' => 400 ) );
+		}
+		list( $db, $table ) = $this->assignee_table( $kind );
+		update_option( "ajcore_default_assignee_{$kind}", $user_id, false );
+		update_option( "ajcore_default_assignee_{$kind}_after_id", (int) $db->get_var( "SELECT MAX(id) FROM `{$table}`" ), false );
+		return rest_ensure_response( array( 'success' => true, 'kind' => $kind, 'user_id' => $user_id ) );
+	}
+
+	/** One-time: give every currently unassigned row the saved default. */
+	public function backfill_ops_assignment_default( WP_REST_Request $request ) {
+		$kind = $this->assignment_kind( $request );
+		if ( '' === $kind ) {
+			return new WP_Error( 'ajcore_invalid_kind', 'kind must be requests or leads.', array( 'status' => 400 ) );
+		}
+		$user_id = (int) get_option( "ajcore_default_assignee_{$kind}", 0 );
+		if ( $user_id <= 0 ) {
+			return new WP_Error( 'ajcore_no_default_assignee', 'Save a default assignee first.', array( 'status' => 400 ) );
+		}
+		list( $db, $table ) = $this->assignee_table( $kind );
+		if ( ! $this->has_assignee_column( $db, $table ) ) {
+			return new WP_Error( 'ajcore_schema_pending', 'The assignee column is not on this database yet; update the plugin first.', array( 'status' => 409 ) );
+		}
+		$updated = (int) $db->query( $db->prepare( "UPDATE `{$table}` SET assigned_user_id = %d WHERE assigned_user_id = 0", $user_id ) );
+		return rest_ensure_response( array( 'success' => true, 'kind' => $kind, 'updated' => $updated ) );
 	}
 
 	// ── Private helpers ───────────────────────────────────────────────────────

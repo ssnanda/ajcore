@@ -68,7 +68,7 @@ class AJCore_Ops_Access {
 			'business-profiles' => 'business-profiles',
 			'rentec' => 'rentec',
 			'hoa' => 'hoa',
-			'staff' => 'settings', 'sync' => 'settings', 'sync-logs' => 'settings', 'event-log' => 'settings', 'self-update' => 'settings',
+			'staff' => 'settings', 'assignment-defaults' => 'settings', 'sync' => 'settings', 'sync-logs' => 'settings', 'event-log' => 'settings', 'self-update' => 'settings',
 		);
 		$filtered = apply_filters( 'ajcore_ops_route_sections', $map );
 		return is_array( $filtered ) ? $filtered : $map;

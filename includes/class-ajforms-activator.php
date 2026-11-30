@@ -1282,6 +1282,10 @@ class AJForms_Activator {
 			if ( ! $has_lead_pipeline_status_col ) {
 				$wpdb->query( "ALTER TABLE $table_leads ADD COLUMN lead_status varchar(50) DEFAULT 'new' NOT NULL, ADD KEY lead_status (lead_status)" );
 			}
+			// AJOps Leads assignee (0 = unassigned), like aj_portal_service_requests.assigned_user_id.
+			if ( ! $wpdb->get_var( "SHOW COLUMNS FROM $table_leads LIKE 'assigned_user_id'" ) ) {
+				$wpdb->query( "ALTER TABLE $table_leads ADD COLUMN assigned_user_id bigint(20) unsigned NOT NULL DEFAULT 0, ADD KEY assigned_user_id (assigned_user_id)" );
+			}
 			$has_lead_follow_up_col = $wpdb->get_var( "SHOW COLUMNS FROM $table_leads LIKE 'lead_follow_up_at'" );
 			if ( ! $has_lead_follow_up_col ) {
 				$wpdb->query( "ALTER TABLE $table_leads ADD COLUMN lead_follow_up_at datetime NULL, ADD KEY lead_follow_up_at (lead_follow_up_at)" );
@@ -1356,7 +1360,7 @@ class AJForms_Activator {
 
 		update_option( 'ajforms_version', AJFORMS_VERSION, false );
 		if ( $customer_number_schema_ready && $service_request_number_schema_ready ) {
-			update_option( 'ajforms_portal_schema_version', '44', false );
+			update_option( 'ajforms_portal_schema_version', '45', false );
 		}
 	}
 
@@ -1653,6 +1657,11 @@ class AJForms_Activator {
 				false
 			);
 			return; // Try again next activation — flag stays unset.
+		}
+
+		// AJOps Leads assignee on the shared table too (leads from every site live here).
+		if ( ! $pdb->get_var( "SHOW COLUMNS FROM $shared_leads LIKE 'assigned_user_id'" ) ) {
+			$pdb->query( "ALTER TABLE $shared_leads ADD COLUMN assigned_user_id bigint(20) unsigned NOT NULL DEFAULT 0, ADD KEY assigned_user_id (assigned_user_id)" );
 		}
 
 		// Shared table may pre-date the tracking column (created by an earlier plugin version).
