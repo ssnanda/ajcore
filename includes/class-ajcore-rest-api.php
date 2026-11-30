@@ -8597,7 +8597,8 @@ class AJCore_REST_API {
 			'automation_rules_source'            => $rules_source,
 			'automation_rules_folder'            => $rules_folder_path,
 			'automation_last_run_at'             => (string) get_option( 'ajcore_ajphone_automation_last_run_at', '' ),
-			'lead_auto_outreach_enabled'         => (string) get_option( 'ajcore_lead_auto_outreach_enabled', '0' ),
+			'history_reset_at'                   => (string) get_option( 'ajcore_ajphone_history_reset_at', '' ),
+			'lead_auto_outreach_enabled'       => (string) get_option( 'ajcore_lead_auto_outreach_enabled', '0' ),
 			'lead_auto_outreach_baseline_id'     => (int) get_option( 'ajcore_lead_auto_outreach_baseline_id', 0 ),
 			'lead_auto_outreach_last_processed_id' => (int) get_option( 'ajcore_lead_auto_outreach_last_processed_id', 0 ),
 			'lead_auto_outreach_from_number'     => (string) get_option( 'ajcore_lead_auto_outreach_from_number', '' ),
@@ -8677,6 +8678,10 @@ class AJCore_REST_API {
 		$last_run_at = $request->get_param( 'automation_last_run_at' );
 		if ( null !== $last_run_at && '' !== (string) $last_run_at ) {
 			update_option( 'ajcore_ajphone_automation_last_run_at', sanitize_text_field( (string) $last_run_at ), false );
+		}
+		// AJOps › AJPhone › Master Reset: AJOps hides texts older than this (ISO time). Zoom keeps them.
+		if ( $request->has_param( 'history_reset_at' ) ) {
+			update_option( 'ajcore_ajphone_history_reset_at', sanitize_text_field( (string) $request->get_param( 'history_reset_at' ) ), false );
 		}
 		$bypass_review = $request->get_param( 'automation_bypass_staff_review' );
 		if ( null !== $bypass_review ) {
