@@ -9777,6 +9777,13 @@ class AJForms_Admin {
 		$days_until_due = ! empty( $args['days_until_due'] ) ? max( 1, absint( $args['days_until_due'] ) ) : 30;
 		$send_email     = ! empty( $args['send_email'] );
 		$raw_items      = isset( $args['items'] ) && is_array( $args['items'] ) ? $args['items'] : array();
+		// AJOps sends one key per charge and reuses it on Retry. Each Stripe write gets a derived
+		// Idempotency-Key, so a retry after a lost reply replays the same invoice instead of creating
+		// a second one (Stripe keeps keys for 24 hours).
+		$request_key = isset( $args['request_key'] ) ? substr( preg_replace( '/[^A-Za-z0-9_-]/', '', (string) $args['request_key'] ), 0, 64 ) : '';
+		$idem        = static function ( $step ) use ( $request_key, $stripe_customer_id ) {
+			return '' === $request_key ? array() : array( 'Idempotency-Key' => 'ajcore-invoice:' . $stripe_customer_id . ':' . $request_key . ':' . $step );
+		};
 
 		$items = array();
 		foreach ( $raw_items as $raw_item ) {
@@ -9826,7 +9833,7 @@ class AJForms_Admin {
 				'days_until_due'                 => $days_until_due,
 				'auto_advance'                   => 'false',
 				'pending_invoice_items_behavior' => 'exclude',
-			) );
+			), 'POST', $idem( 'create' ) );
 			if ( is_wp_error( $invoice ) ) {
 				return $invoice;
 			}
@@ -9850,7 +9857,7 @@ class AJForms_Admin {
 					$bulk[ "lines[{$i}][period][end]" ]   = $item['period_end'];
 				}
 			}
-			$added = $this->stripe_api_request( 'invoices/' . rawurlencode( $invoice_id ) . '/add_lines', $secret_key, $bulk );
+			$added = $this->stripe_api_request( 'invoices/' . rawurlencode( $invoice_id ) . '/add_lines', $secret_key, $bulk, 'POST', $idem( 'lines' ) );
 			if ( ! is_wp_error( $added ) ) {
 				$lines_added = true;
 				foreach ( $items as $item ) {
@@ -9860,7 +9867,7 @@ class AJForms_Admin {
 			// add_lines needs a recent Stripe API version — fall back to per-item calls below.
 		}
 		if ( ! $lines_added ) {
-			foreach ( $items as $item ) {
+			foreach ( $items as $item_index => $item ) {
 				$body = array(
 					'customer'    => $stripe_customer_id,
 					'amount'      => (string) (int) round( $item['amount'] * 100 ),
@@ -9874,7 +9881,7 @@ class AJForms_Admin {
 					$body['period[start]'] = $item['period_start'];
 					$body['period[end]']   = $item['period_end'];
 				}
-				$created_item = $this->stripe_api_request( 'invoiceitems', $secret_key, $body );
+				$created_item = $this->stripe_api_request( 'invoiceitems', $secret_key, $body, 'POST', $idem( 'item-' . $item_index ) );
 				if ( is_wp_error( $created_item ) ) {
 					return $created_item;
 				}
@@ -9885,7 +9892,7 @@ class AJForms_Admin {
 		$hosted_url      = '';
 		$invoice_warning = '';
 		if ( '' !== $invoice_id ) {
-			$finalized = $this->stripe_api_request( 'invoices/' . rawurlencode( $invoice_id ) . '/finalize', $secret_key, array( 'auto_advance' => 'false' ) );
+			$finalized = $this->stripe_api_request( 'invoices/' . rawurlencode( $invoice_id ) . '/finalize', $secret_key, array( 'auto_advance' => 'false' ), 'POST', $idem( 'finalize' ) );
 			if ( is_wp_error( $finalized ) ) {
 				return $finalized;
 			}
@@ -9894,15 +9901,22 @@ class AJForms_Admin {
 			if ( is_array( $payment_intent ) ) $payment_intent = $payment_intent['id'] ?? '';
 			$payment_intent = sanitize_text_field( (string) $payment_intent );
 			if ( '' === $payment_intent ) {
+				// Basil (2025-03-31+) dropped invoice.payment_intent (expanding it is an error); the
+				// PaymentIntent created at finalization is in invoice.payments, still status "open".
 				$finalized_invoice = $this->stripe_api_get(
 					'invoices/' . rawurlencode( $invoice_id ),
 					$secret_key,
-					array( 'expand[]' => 'payment_intent' )
+					array( 'expand[]' => 'payments' )
 				);
-				if ( ! is_wp_error( $finalized_invoice ) ) {
-					$payment_intent = $finalized_invoice['payment_intent'] ?? '';
-					if ( is_array( $payment_intent ) ) $payment_intent = $payment_intent['id'] ?? '';
-					$payment_intent = sanitize_text_field( (string) $payment_intent );
+				if ( ! is_wp_error( $finalized_invoice ) && ! empty( $finalized_invoice['payments']['data'] ) && is_array( $finalized_invoice['payments']['data'] ) ) {
+					foreach ( $finalized_invoice['payments']['data'] as $payment_entry ) {
+						$candidate = is_array( $payment_entry ) && isset( $payment_entry['payment']['payment_intent'] ) ? $payment_entry['payment']['payment_intent'] : '';
+						if ( is_array( $candidate ) ) $candidate = $candidate['id'] ?? '';
+						if ( 0 === strpos( (string) $candidate, 'pi_' ) ) {
+							$payment_intent = sanitize_text_field( (string) $candidate );
+							break;
+						}
+					}
 				}
 			}
 			if ( 0 === strpos( $payment_intent, 'pi_' ) ) {
@@ -9913,16 +9927,15 @@ class AJForms_Admin {
 				}
 			}
 			if ( $send_email ) {
-				$sent = $this->stripe_api_request( 'invoices/' . rawurlencode( $invoice_id ) . '/send', $secret_key );
+				$sent = $this->stripe_api_request( 'invoices/' . rawurlencode( $invoice_id ) . '/send', $secret_key, array(), 'POST', $idem( 'send' ) );
 				if ( is_wp_error( $sent ) ) {
 					return array( 'success' => true, 'partial_success' => true, 'mode' => $mode, 'invoice_id' => $invoice_id, 'hosted_invoice_url' => $hosted_url, 'total' => round( $total, 2 ), 'item_count' => count( $items ), 'warning' => __( 'The invoice was finalized, but Stripe could not send the email. Open the invoice in Stripe to send it manually.', 'ajforms' ) );
 				}
 			}
-			// Keep AJOps/AJCore customer billing views current without requiring a manual Full Sync.
-			$customer_sync = $this->sync_portal_stripe_transactions( $secret_key, $stripe_customer_id );
-			if ( is_wp_error( $customer_sync ) && '' === $invoice_warning ) {
-				$invoice_warning = sprintf( __( 'The invoice was created, but the customer billing view could not refresh automatically: %s', 'ajforms' ), $customer_sync->get_error_message() );
-			}
+			// Keep AJOps/AJCore customer billing views current without a manual Full Sync — but after the
+			// reply. Run inline, this full per-customer Stripe sync could outlast the host's time limit
+			// after the invoice was already finalized, so AJOps got an error page for a created invoice.
+			$this->queue_customer_billing_sync( $stripe_customer_id );
 		}
 
 		$result = array(
@@ -9938,6 +9951,48 @@ class AJForms_Admin {
 			$result['warning']         = $invoice_warning;
 		}
 		return $result;
+	}
+
+	/**
+	 * Refreshes one customer's synced Stripe billing rows after the current request has replied.
+	 * With LiteSpeed/PHP-FPM the reply is flushed first and the sync runs in the same process;
+	 * otherwise it runs as a one-off WP-Cron event (hook ajcore_customer_billing_sync).
+	 */
+	private function queue_customer_billing_sync( $stripe_customer_id ) {
+		$stripe_customer_id = sanitize_text_field( (string) $stripe_customer_id );
+		if ( '' === $stripe_customer_id ) {
+			return;
+		}
+		if ( function_exists( 'litespeed_finish_request' ) || function_exists( 'fastcgi_finish_request' ) ) {
+			add_action( 'shutdown', function () use ( $stripe_customer_id ) {
+				if ( function_exists( 'litespeed_finish_request' ) ) {
+					litespeed_finish_request();
+				} else {
+					fastcgi_finish_request();
+				}
+				$this->run_customer_billing_sync( $stripe_customer_id );
+			}, 1000 );
+			return;
+		}
+		if ( ! wp_next_scheduled( 'ajcore_customer_billing_sync', array( $stripe_customer_id ) ) ) {
+			wp_schedule_single_event( time(), 'ajcore_customer_billing_sync', array( $stripe_customer_id ) );
+		}
+	}
+
+	/** Cron / shutdown handler for queue_customer_billing_sync(). */
+	public function run_customer_billing_sync( $stripe_customer_id ) {
+		$stripe_customer_id = sanitize_text_field( (string) $stripe_customer_id );
+		$secret_key         = $this->get_stripe_secret_key_for_portal();
+		if ( '' === $stripe_customer_id || '' === $secret_key ) {
+			return;
+		}
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 300 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		}
+		$result = $this->sync_portal_stripe_transactions( $secret_key, $stripe_customer_id );
+		if ( is_wp_error( $result ) ) {
+			error_log( 'AJCore customer billing sync failed for ' . $stripe_customer_id . ': ' . $result->get_error_message() ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+		}
 	}
 
 	/**

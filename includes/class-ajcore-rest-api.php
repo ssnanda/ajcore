@@ -1835,6 +1835,7 @@ class AJCore_REST_API {
 				'mode'           => sanitize_key( (string) $request->get_param( 'mode' ) ),
 				'days_until_due' => absint( $request->get_param( 'days_until_due' ) ),
 				'send_email'     => ! empty( $request->get_param( 'send_email' ) ),
+				'request_key'    => sanitize_text_field( (string) $request->get_param( 'request_key' ) ),
 			)
 		);
 		if ( is_wp_error( $result ) ) {

@@ -84,6 +84,7 @@ class AJForms {
 		add_action( 'ajcore_local_recurring_transactions', array( $plugin_admin, 'run_local_recurring_transactions_job' ) );
 		add_action( 'ajcore_chat_auto_close_stale', array( $plugin_admin, 'run_chat_auto_close_job' ) );
 		add_action( 'ajcore_manual_sync_run', array( $plugin_admin, 'run_manual_sync_job_from_transient' ) );
+		add_action( 'ajcore_customer_billing_sync', array( $plugin_admin, 'run_customer_billing_sync' ) );
 		add_action( 'admin_init', array( $plugin_admin, 'maybe_upgrade_product_page_content' ) );
 		// Auto-create product pages (Shop > Product pages setting): after the synced product list or
 		// the "In shop" selection changes, from wp-admin or the cron sync alike.
@@ -2234,6 +2235,25 @@ class AJForms {
 		}
 
 		return '';
+	}
+
+	/**
+	 * Escaped text with USPS tracking numbers linked to usps.com's public tracking page. Postage
+	 * charges carry the number in the line description ("… · USPS Tracking 9400…"); domestic IMpb
+	 * numbers are 20–22 digits starting with 9, international ones are AA123456789US.
+	 */
+	private function portal_tracking_html( $text ) {
+		$parts = preg_split( '/\b(9\d{19,21}|[A-Z]{2}\d{9}US)\b/', (string) $text, -1, PREG_SPLIT_DELIM_CAPTURE );
+		$html  = '';
+		foreach ( (array) $parts as $i => $part ) {
+			if ( 1 === $i % 2 ) {
+				$url   = 'https://tools.usps.com/go/TrackConfirmAction?tLabels=' . rawurlencode( $part );
+				$html .= '<a href="' . esc_url( $url ) . '" target="_blank" rel="noopener noreferrer" title="' . esc_attr__( 'Track on USPS.com', 'ajforms' ) . '">' . esc_html( $part ) . '</a>';
+			} else {
+				$html .= esc_html( $part );
+			}
+		}
+		return $html;
 	}
 
 	private function get_portal_ledger_display_description( $entry ) {
@@ -4951,7 +4971,7 @@ class AJForms {
 						<tbody>
 							<?php foreach ( $pending_draft_invoices as $invoice ) : ?>
 								<tr>
-									<td><?php echo esc_html( $this->get_portal_ledger_display_description( $invoice ) ); ?></td>
+									<td><?php echo $this->portal_tracking_html( $this->get_portal_ledger_display_description( $invoice ) ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside ?></td>
 									<td><?php echo esc_html( $this->format_portal_money( $invoice->amount, $invoice->currency ) ); ?></td>
 									<td><?php esc_html_e( 'Draft — pending finalization', 'ajforms' ); ?></td>
 								</tr>
@@ -5046,7 +5066,7 @@ class AJForms {
 								?>
 								<tr>
 									<td data-label="<?php esc_attr_e( 'Date', 'ajforms' ); ?>"><?php echo esc_html( $entry_display_date ? $this->format_portal_date( $entry_display_date ) : '-' ); ?></td>
-									<td><?php echo esc_html( $entry_display_description ); ?><?php if ( $entry_client_note ) : ?><br><small><?php echo esc_html( $entry_client_note ); ?></small><?php endif; ?></td><td data-label="<?php esc_attr_e( 'Service Period', 'ajforms' ); ?>" class="<?php echo '' !== $entry_service_period ? '' : 'aj-portal-td-empty'; ?>"><?php echo esc_html( '' !== $entry_service_period ? $entry_service_period : '-' ); ?></td>
+									<td><?php echo $this->portal_tracking_html( $entry_display_description ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped inside ?><?php if ( $entry_client_note ) : ?><br><small><?php echo esc_html( $entry_client_note ); ?></small><?php endif; ?></td><td data-label="<?php esc_attr_e( 'Service Period', 'ajforms' ); ?>" class="<?php echo '' !== $entry_service_period ? '' : 'aj-portal-td-empty'; ?>"><?php echo esc_html( '' !== $entry_service_period ? $entry_service_period : '-' ); ?></td>
 									<td data-label="<?php esc_attr_e( 'Status', 'ajforms' ); ?>"><?php echo esc_html( 'admin_review_required' === $entry->status ? __( 'Under Review', 'ajforms' ) : ucwords( str_replace( '_', ' ', $entry->status ) ) ); ?></td>
 									<td data-label="<?php esc_attr_e( 'Debit', 'ajforms' ); ?>" class="<?php echo $entry_debit_credit['debit'] ? '' : 'aj-portal-td-empty'; ?>"><?php echo esc_html( $entry_debit_credit['debit'] ? $entry_debit_credit['debit'] : '-' ); ?></td>
 									<td data-label="<?php esc_attr_e( 'Credit', 'ajforms' ); ?>" class="<?php echo $entry_debit_credit['credit'] ? '' : 'aj-portal-td-empty'; ?>"><?php echo esc_html( $entry_debit_credit['credit'] ? $entry_debit_credit['credit'] : '-' ); ?></td>
