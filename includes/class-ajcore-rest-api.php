@@ -1154,9 +1154,55 @@ class AJCore_REST_API {
 		$customers = $this->attach_customer_portal_user_links( $customers );
 		$customers = $this->attach_customer_site_access( $customers );
 		$customers = $this->attach_customer_pmb_numbers( $customers );
+		$customers = $this->attach_customer_business_names( $customers );
 		$customers = $this->attach_customer_service_types( $customers );
 		$customers = $this->collapse_merged_ops_customers( $customers );
 		return rest_ensure_response( array( 'customers' => $customers ) );
+	}
+
+	/** Sets business_name / individual_name on each list row the same way get_ops_customer() does:
+	 *  metadata first, then Stripe's top-level customer fields kept in raw_data. raw_data is read
+	 *  in a separate query so the list response never carries the full Stripe object. */
+	private function attach_customer_business_names( $customers ) {
+		$pdb   = $this->get_portal_db();
+		$table = $this->portal_table( 'aj_portal_stripe_customers' );
+		$raw   = array();
+		$ids   = array();
+		foreach ( (array) $customers as $c ) {
+			$id = (string) ( $c['stripe_customer_id'] ?? '' );
+			if ( '' !== $id && 0 !== strpos( $id, 'local_' ) ) {
+				$ids[] = $id;
+			}
+		}
+		if ( $ids && $this->table_exists( $pdb, $table ) && in_array( 'raw_data', $this->existing_columns( $pdb, $table, array( 'raw_data' ) ), true ) ) {
+			foreach ( array_chunk( array_values( array_unique( $ids ) ), 200 ) as $chunk ) {
+				$placeholders = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$rows = $pdb->get_results( $pdb->prepare( "SELECT stripe_customer_id, raw_data FROM `{$table}` WHERE stripe_customer_id IN ({$placeholders})", $chunk ), ARRAY_A );
+				foreach ( (array) $rows as $row ) {
+					$parsed = json_decode( (string) $row['raw_data'], true );
+					if ( is_array( $parsed ) ) {
+						$raw[ $row['stripe_customer_id'] ] = array(
+							'business_name'   => (string) ( $parsed['business_name'] ?? ( $parsed['metadata']['business_name'] ?? '' ) ),
+							'individual_name' => (string) ( $parsed['individual_name'] ?? ( $parsed['metadata']['individual_name'] ?? '' ) ),
+						);
+					}
+				}
+			}
+		}
+		foreach ( $customers as &$c ) {
+			$meta = is_array( $c['metadata'] ?? null ) ? $c['metadata'] : array();
+			$id   = (string) ( $c['stripe_customer_id'] ?? '' );
+			foreach ( array( 'business_name', 'individual_name' ) as $field ) {
+				$value = (string) ( $meta[ $field ] ?? '' );
+				if ( '' === $value && isset( $raw[ $id ][ $field ] ) ) {
+					$value = $raw[ $id ][ $field ];
+				}
+				$c[ $field ] = $value;
+			}
+		}
+		unset( $c );
+		return $customers;
 	}
 
 	private function collapse_merged_ops_customers( $customers ) {

@@ -6639,7 +6639,8 @@ class AJForms_Admin {
 				$this->get_lead_notes_table(),
 				array(
 					'lead_id'     => absint( $lead_id ),
-					'note'        => '[Email] ' . $subject . "\n" . $body,
+					/* translators: %s: email subject */
+					'note'        => sprintf( __( 'Email sent: %s', 'ajforms' ), $subject ),
 					'created_by'  => get_current_user_id(),
 					'author_name' => $actor ? (string) $actor->display_name : '',
 					'created_at'  => current_time( 'mysql' ),
