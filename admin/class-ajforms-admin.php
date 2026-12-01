@@ -5781,7 +5781,7 @@ class AJForms_Admin {
 			if ( '' === $p ) {
 				continue;
 			}
-			$paragraphs_html .= '<p style="margin:0 0 18px;font-size:16px;line-height:1.6;color:#475569;">' . esc_html( $p ) . '</p>';
+			$paragraphs_html .= '<p style="margin:0 0 18px;font-size:16px;line-height:1.6;color:#475569;">' . nl2br( esc_html( $p ) ) . '</p>';
 		}
 
 		$info_box_html = '';
