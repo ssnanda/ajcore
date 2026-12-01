@@ -6606,6 +6606,15 @@ class AJForms_Admin {
 		$from_email = $sender['from_email'];
 		$from_name  = $sender['from_name'];
 		$site_name  = $brand['site_name'];
+		$name       = $this->extract_lead_field( $decoded, array( 'name', 'full name', 'your name' ) );
+		$first_name = '' !== $name ? strtok( trim( $name ), " \t\r\n" ) : '';
+		$merge      = array(
+			'{name}'       => '' !== $name ? $name : __( 'there', 'ajforms' ),
+			'{first_name}' => '' !== $first_name ? $first_name : __( 'there', 'ajforms' ),
+			'{site_name}'  => $site_name,
+		);
+		$subject    = strtr( $subject, $merge );
+		$body       = strtr( $body, $merge );
 
 		$paragraphs = array_values( array_filter( array_map( 'trim', preg_split( '/\n\s*\n/', $body ) ) ) );
 		$message    = $this->render_branded_email_html( array_merge(
