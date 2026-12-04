@@ -1061,32 +1061,90 @@ class AJCore_Zoho_Mail {
 	 * array( text, html ) when a field holds more than the short preview, else null; $notes gets what came back.
 	 */
 	private function shared_body_fields( $message_id, array $details, $address, &$notes ) {
-		$data = $this->shared_get( '/messages/' . rawurlencode( (string) $message_id ), array( 'fields' => 'content,htmlSummary,summary,title,folderDetails,groupId,mailSpaceId', 'includeAttachments' => 'true' ), $address );
-		if ( is_wp_error( $data ) ) {
-			$notes[] = 'shared body fields: ' . $data->get_error_message();
-			return null;
-		}
 		$summary = self::deep_string( $details, array( 'summary' ) );
-		$leaves  = self::string_leaves( isset( $data['data'] ) ? $data['data'] : $data );
-		$best_html = '';
-		foreach ( $leaves as $val ) {
-			$val = html_entity_decode( $val, ENT_QUOTES, 'UTF-8' );
-			if ( strlen( $val ) > max( 600, strlen( $summary ) * 2 ) && false !== stripos( $val, '<' ) && strlen( $val ) > strlen( $best_html ) ) {
-				$best_html = $val;
+		// Zoho's V2 "Get a message" now returns the shared message itself; older responses only carry the body when
+		// `fields` asks for it. Try the plain call first, then the explicit field list.
+		$queries = array(
+			array( 'includeAttachments' => 'true' ),
+			array( 'fields' => 'content,htmlSummary,summary,title,folderDetails,groupId,mailSpaceId', 'includeAttachments' => 'true' ),
+		);
+		foreach ( $queries as $query ) {
+			$data = $this->shared_get( '/messages/' . rawurlencode( (string) $message_id ), $query, $address );
+			if ( is_wp_error( $data ) ) {
+				$notes[] = 'shared body fields: ' . $data->get_error_message();
+				continue;
 			}
-		}
-		if ( '' !== $best_html ) {
-			$text = self::html_to_text( $best_html );
-			if ( strlen( $text ) > strlen( $summary ) + 40 ) {
-				return array( $text, self::clean_email_html( $best_html ) );
+			$raw = self::body_from_detail( $data, $summary );
+			if ( '' !== $raw ) {
+				$is_html = false !== stripos( $raw, '<' );
+				return array( $is_html ? self::html_to_text( $raw ) : $raw, $is_html ? self::clean_email_html( $raw ) : '' );
 			}
+			$lens = array_map( 'strlen', self::string_leaves( isset( $data['data'] ) ? $data['data'] : $data ) );
+			arsort( $lens );
+			$notes[] = 'shared body fields returned: ' . implode( ', ', array_slice( array_map( static function ( $k, $v ) {
+				return $k . '=' . $v;
+			}, array_keys( $lens ), $lens ), 0, 8 ) );
 		}
-		$lens = array_map( 'strlen', $leaves );
-		arsort( $lens );
-		$notes[] = 'shared body fields returned: ' . implode( ', ', array_slice( array_map( static function ( $k, $v ) {
-			return $k . '=' . $v;
-		}, array_keys( $lens ), $lens ), 0, 8 ) );
 		return null;
+	}
+
+	/** Visible-text length of an HTML or text value, without a trailing "…". */
+	private static function plain_len( $s ) {
+		return strlen( preg_replace( '/(\.\.\.|…)$/u', '', trim( preg_replace( '/\s+/', ' ', wp_strip_all_tags( (string) $s ) ) ) ) );
+	}
+
+	/**
+	 * The body in a shared "Get a message" reply ('' when there is none). Real body fields (htmlContent, content, body,
+	 * messageBody) count even when short, since short mail fits in its summary; the htmlSummary/summary previews only count
+	 * when clearly longer than the list summary. Else the longest substantial HTML value anywhere in the reply.
+	 */
+	private static function body_from_detail( array $data, $summary ) {
+		$content = isset( $data['data']['message']['content'] ) ? $data['data']['message']['content'] : ( isset( $data['data']['content'] ) ? $data['data']['content'] : null );
+		$floor   = self::plain_len( $summary ) + 20;
+		$preview = array();
+		if ( is_array( $content ) ) {
+			$full = array();
+			foreach ( array( 'htmlContent', 'content', 'body', 'messageBody' ) as $k ) {
+				if ( isset( $content[ $k ] ) && is_string( $content[ $k ] ) && '' !== trim( $content[ $k ] ) ) {
+					$full[] = $content[ $k ];
+				}
+			}
+			foreach ( array( 'htmlSummary', 'summary' ) as $k ) {
+				if ( isset( $content[ $k ] ) && is_string( $content[ $k ] ) ) {
+					$preview[] = html_entity_decode( $content[ $k ], ENT_QUOTES, 'UTF-8' );
+				}
+			}
+			foreach ( $full as $v ) {
+				if ( false !== stripos( $v, '<' ) ) {
+					return $v;
+				}
+			}
+			foreach ( $full as $v ) {
+				if ( self::plain_len( $v ) > $floor ) {
+					return $v;
+				}
+			}
+			foreach ( $preview as $v ) {
+				if ( self::plain_len( $v ) > $floor ) {
+					return $v;
+				}
+			}
+		}
+		$best = '';
+		$min  = max( 20, (int) floor( self::plain_len( $summary ) * 0.7 ) );
+		foreach ( self::string_leaves( isset( $data['data'] ) ? $data['data'] : $data ) as $v ) {
+			$v = html_entity_decode( $v, ENT_QUOTES, 'UTF-8' );
+			if ( false === stripos( $v, '<' ) || strlen( $v ) <= 120 || self::plain_len( $v ) < $min ) {
+				continue;
+			}
+			if ( in_array( $v, $preview, true ) && self::plain_len( $v ) <= $floor ) {
+				continue;
+			}
+			if ( strlen( $v ) > strlen( $best ) ) {
+				$best = $v;
+			}
+		}
+		return $best;
 	}
 
 	/** The full message text: first from the shared API's own body fields, else from the copy in the login's own mailbox (content, then raw message). $debug collects why it failed. */
@@ -1153,6 +1211,8 @@ class AJCore_Zoho_Mail {
 		$full       = $this->full_body_text( (string) $message_id, $details, $address, $body_debug, $body_html );
 		if ( '' !== $full ) {
 			$body_text = $full;
+		} elseif ( ! preg_match( '/(\.\.\.|…)\s*$/u', trim( $body_text ) ) ) {
+			$body_debug = array(); // the summary is not cut off, so it is the whole message
 		}
 		$att_debug = array(); // why the attachment list could not be read; '' when it was
 		$loc       = $this->locate_message( (string) $message_id, $details, $att_debug );
@@ -1202,33 +1262,86 @@ class AJCore_Zoho_Mail {
 	}
 
 	/**
-	 * A message's PDF attachments as listed by the Shared Mailbox API ("Get a Message" with includeAttachments=true;
-	 * https://www.zoho.com/mail/help/api/v2/get-a-message.html), with "s:"-prefixed ids. Inline images are skipped.
+	 * A message's PDF attachments from the Shared Mailbox API, with "s:"-prefixed ids. First the dedicated V2 list
+	 * (GET /v2/sharedmailbox/{addr}/messages/{id}/attachments; https://www.zoho.com/mail/help/api/v2/list-attachments-of-a-message.html),
+	 * then "Get a Message" with includeAttachments=true. Inline images are skipped. When Zoho names PDFs but gives no id
+	 * to download them, the error names the files, so the pipeline still shows what is attached.
 	 */
 	private function shared_pdf_attachments( $message_id, $address = '' ) {
-		$data = $this->shared_get( '/messages/' . rawurlencode( $message_id ), array( 'includeAttachments' => 'true' ), $address );
-		if ( is_wp_error( $data ) ) {
-			return $data;
+		$names  = array();
+		$errors = array();
+		foreach ( array( array( '/messages/' . rawurlencode( $message_id ) . '/attachments', array() ), array( '/messages/' . rawurlencode( $message_id ), array( 'includeAttachments' => 'true' ) ) ) as $call ) {
+			$data = $this->shared_get( $call[0], $call[1], $address );
+			if ( is_wp_error( $data ) ) {
+				$errors[] = $data->get_error_message();
+				continue;
+			}
+			$out = array();
+			foreach ( self::attachment_items( isset( $data['data'] ) ? $data['data'] : $data ) as $a ) {
+				$is_pdf = 0 === strcasecmp( substr( $a['name'], -4 ), '.pdf' ) || false !== stripos( $a['type'], 'pdf' );
+				if ( ! $is_pdf ) {
+					continue;
+				}
+				if ( '' === $a['id'] ) {
+					$names[ $a['name'] ] = true;
+					continue;
+				}
+				$out[] = array(
+					'filename'      => 0 === strcasecmp( substr( $a['name'], -4 ), '.pdf' ) ? $a['name'] : $a['name'] . '.pdf',
+					'attachment_id' => 's:' . $a['id'],
+					'size'          => $a['size'],
+				);
+			}
+			if ( $out ) {
+				return $out;
+			}
 		}
-		// Breadth-first, so the message's own list is found before any comment's attachments.
-		$list = self::deep_find( isset( $data['data'] ) ? $data['data'] : $data, 'attachments' );
-		$out  = array();
-		foreach ( is_array( $list ) ? $list : array() as $a ) {
-			if ( ! is_array( $a ) || empty( $a['attachmentId'] ) || ! empty( $a['isAttachmentInline'] ) ) {
+		if ( $names ) {
+			return new WP_Error( 'zoho_mail_attachment_no_id', sprintf( __( 'Zoho lists %s but gives no id to download it.', 'ajcore' ), implode( ', ', array_keys( $names ) ) ) );
+		}
+		return $errors && count( $errors ) > 1 ? new WP_Error( 'zoho_mail_api_error', implode( ' | ', $errors ) ) : array();
+	}
+
+	/** Attachment-like items anywhere in a Zoho reply: id ('' when none), name, size, type; inline images skipped. */
+	private static function attachment_items( $node, $depth = 0 ) {
+		$out = array();
+		if ( ! is_array( $node ) || $depth > 8 ) {
+			return $out;
+		}
+		foreach ( $node as $it ) {
+			if ( ! is_array( $it ) ) {
 				continue;
 			}
-			$name   = isset( $a['attachmentName'] ) ? (string) $a['attachmentName'] : '';
-			$format = strtolower( (string) ( isset( $a['attachmentFormat'] ) ? $a['attachmentFormat'] : '' ) );
-			$type   = strtolower( (string) ( isset( $a['attachmentFileType'] ) ? $a['attachmentFileType'] : '' ) );
-			$is_pdf = 0 === strcasecmp( substr( $name, -4 ), '.pdf' ) || 'pdf' === $format || false !== strpos( $type, 'pdf' );
-			if ( '' === $name || ! $is_pdf ) {
+			$name = '';
+			foreach ( array( 'attachmentName', 'attachmentFileName', 'fileName' ) as $k ) {
+				if ( ! empty( $it[ $k ] ) && is_string( $it[ $k ] ) ) {
+					$name = $it[ $k ];
+					break;
+				}
+			}
+			if ( '' === $name ) {
+				$out = array_merge( $out, self::attachment_items( $it, $depth + 1 ) );
 				continue;
 			}
-			$out[] = array(
-				'filename'      => 0 === strcasecmp( substr( $name, -4 ), '.pdf' ) ? $name : $name . '.pdf',
-				'attachment_id' => 's:' . (string) $a['attachmentId'],
-				'size'          => isset( $a['attachmentSize'] ) ? (int) $a['attachmentSize'] : 0,
-			);
+			if ( ! empty( $it['isAttachmentInline'] ) ) {
+				continue;
+			}
+			$id = '';
+			foreach ( array( 'attachmentId', 'attachId', 'fileId', 'storeName', 'id' ) as $k ) {
+				if ( isset( $it[ $k ] ) && '' !== (string) $it[ $k ] && ! is_array( $it[ $k ] ) ) {
+					$id = (string) $it[ $k ];
+					break;
+				}
+			}
+			$type = '';
+			foreach ( array( 'contentType', 'attachmentType', 'attachmentFileType', 'attachmentFormat', 'mimeType' ) as $k ) {
+				if ( ! empty( $it[ $k ] ) && is_string( $it[ $k ] ) ) {
+					$type = $it[ $k ];
+					break;
+				}
+			}
+			$size  = isset( $it['attachmentSize'] ) ? $it['attachmentSize'] : ( isset( $it['fileSize'] ) ? $it['fileSize'] : ( isset( $it['size'] ) ? $it['size'] : 0 ) );
+			$out[] = array( 'id' => $id, 'name' => $name, 'size' => (int) $size, 'type' => $type );
 		}
 		return $out;
 	}
@@ -1257,9 +1370,8 @@ class AJCore_Zoho_Mail {
 	}
 
 	/**
-	 * Bytes of an attachment listed by the Shared Mailbox API. Zoho documents the listing but (as of 2026-11) no shared
-	 * download route: /v2/sharedmailbox/{addr}/messages/{id}/attachments/{aid} answers 404 URL_RULE_NOT_CONFIGURED. The
-	 * only documented download is the regular GET /accounts/{accountId}/folders/{folderId}/messages/{id}/attachments/{aid}
+	 * Bytes of an attachment listed by the Shared Mailbox API. First Zoho's V2 shared download (documented since 2026-12;
+	 * in 2026-11 it answered 404 URL_RULE_NOT_CONFIGURED). Fallback, the older documented download the regular GET /accounts/{accountId}/folders/{folderId}/messages/{id}/attachments/{aid}
 	 * (https://www.zoho.com/mail/help/api/get-attachment-content.html). "Get a Message" on the shared mailbox reports the
 	 * message's folderId plus groupId / mailSpaceId, so that route is tried with each candidate account id (shared
 	 * mailbox ids first, then the login's own). Read-only GETs; the first that returns real PDF bytes ("%PDF") is
@@ -1270,7 +1382,31 @@ class AJCore_Zoho_Mail {
 		if ( '' === $address ) {
 			return new WP_Error( 'zoho_mail_not_connected', __( 'Zoho Mail is not connected.', 'ajcore' ) );
 		}
-		// Same field list the full-body read already uses successfully against this API.
+		// Documented V2 shared download (https://www.zoho.com/mail/help/api/v2/download-message-attachment.html): the
+		// file comes back Base64 in JSON; some data centers answer with the raw bytes.
+		$v2 = $this->api_request( '/v2/sharedmailbox/' . $this->path_address( $address ) . '/messages/' . rawurlencode( $message_id ) . '/attachments/' . rawurlencode( $attachment_id ) );
+		$v2_note = '';
+		if ( is_wp_error( $v2 ) ) {
+			$v2_note = 'v2 download: ' . $v2->get_error_message();
+		} elseif ( 200 === $v2['status'] && 0 === strpos( ltrim( (string) $v2['raw'] ), '%PDF' ) ) {
+			return $v2['raw'];
+		} elseif ( 200 === $v2['status'] ) {
+			$best = '';
+			foreach ( self::string_leaves( $v2['data'] ) as $leaf ) {
+				$leaf = preg_replace( '/\s+/', '', preg_replace( '/^data:[^,]+,/', '', $leaf ) );
+				if ( strlen( $leaf ) > strlen( $best ) && 0 === strlen( $leaf ) % 4 && preg_match( '/^[A-Za-z0-9+\/]+={0,2}$/', $leaf ) ) {
+					$best = $leaf;
+				}
+			}
+			$bytes = '' === $best ? false : base64_decode( $best, true );
+			if ( is_string( $bytes ) && 0 === strpos( $bytes, '%PDF' ) ) {
+				return $bytes;
+			}
+			$v2_note = 'v2 download: HTTP 200 without PDF content';
+		} else {
+			$v2_note = 'v2 download: HTTP ' . $v2['status'] . ' ' . substr( preg_replace( '/\s+/', ' ', (string) $v2['raw'] ), 0, 90 );
+		}
+		// Older route: the regular account download, tried with each account id the message reports.
 		$data = $this->shared_get( '/messages/' . rawurlencode( $message_id ), array( 'fields' => 'content,htmlSummary,summary,title,folderDetails,groupId,mailSpaceId', 'includeAttachments' => 'true' ), $address );
 		if ( is_wp_error( $data ) ) {
 			return $data;
@@ -1293,7 +1429,7 @@ class AJCore_Zoho_Mail {
 		if ( isset( $candidates[ $known ] ) ) {
 			$candidates = array( $known => $candidates[ $known ] ) + $candidates;
 		}
-		$tried = array();
+		$tried = '' === $v2_note ? array() : array( $v2_note );
 		foreach ( $candidates as $label => $account ) {
 			$use_folder = $folder;
 			if ( '' === $use_folder ) {
