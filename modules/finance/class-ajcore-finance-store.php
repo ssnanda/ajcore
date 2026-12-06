@@ -74,6 +74,8 @@ class AJCore_Finance_Store {
 			'redirect_uri'     => '',        // optional; only for OAuth banks that need a full-page redirect (must be listed in the Plaid dashboard)
 			'sync_enabled'     => true,
 			'days_requested'   => 730,
+			'link_name'        => '',        // name Plaid shows in Link ("<name> uses Plaid…"); blank = site name. Production may use the Dashboard app profile name instead.
+			'account_types'    => array( 'depository', 'credit' ), // offered in Plaid Link (account_filters); loans/investments off by default
 			'webhook_key'      => '',        // random; part of the webhook URL so stray posts are ignored
 		);
 	}
@@ -117,6 +119,13 @@ class AJCore_Finance_Store {
 		}
 		if ( array_key_exists( 'redirect_uri', $in ) ) {
 			$cur['redirect_uri'] = esc_url_raw( trim( (string) $in['redirect_uri'] ) );
+		}
+		if ( isset( $in['account_types'] ) && is_array( $in['account_types'] ) ) {
+			$types                = array_values( array_intersect( array( 'depository', 'credit', 'loan', 'investment' ), array_map( 'strval', $in['account_types'] ) ) );
+			$cur['account_types'] = $types ? $types : array( 'depository', 'credit' );
+		}
+		if ( array_key_exists( 'link_name', $in ) ) {
+			$cur['link_name'] = substr( sanitize_text_field( (string) $in['link_name'] ), 0, 30 );
 		}
 		if ( array_key_exists( 'days_requested', $in ) ) {
 			$cur['days_requested'] = max( 1, min( 730, (int) $in['days_requested'] ) );

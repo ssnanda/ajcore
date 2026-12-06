@@ -58,7 +58,7 @@ class AJCore_Finance_Plaid {
 	/** Link token for a new link, or update mode (re-login) when an access token is given. */
 	public static function link_token( $access_token = '' ) {
 		$s    = AJCore_Finance_Store::settings();
-		$name = get_bloginfo( 'name' );
+		$name = '' !== (string) $s['link_name'] ? (string) $s['link_name'] : get_bloginfo( 'name' );
 		$body = array(
 			'client_name'   => substr( '' !== $name ? $name : 'AJCore', 0, 30 ),
 			'language'      => 'en',
@@ -72,8 +72,17 @@ class AJCore_Finance_Plaid {
 		if ( '' !== $s['redirect_uri'] ) {
 			$body['redirect_uri'] = $s['redirect_uri'];
 		}
+		// Only the account types chosen in Settings → Finance are offered (Plaid account_filters); all four = no filter.
+		$types = array_values( array_intersect( array( 'depository', 'credit', 'loan', 'investment' ), (array) $s['account_types'] ) );
+		if ( $types && count( $types ) < 4 ) {
+			$body['account_filters'] = array();
+			foreach ( $types as $t ) {
+				$body['account_filters'][ $t ] = array( 'account_subtypes' => array( 'all' ) );
+			}
+		}
 		if ( '' !== $access_token ) {
 			$body['access_token'] = $access_token; // update mode: no products
+			$body['update']       = array( 'account_selection_enabled' => true ); // lets the user add or drop accounts on reconnect
 		} else {
 			$body['products']     = array( 'transactions' );
 			$body['transactions'] = array( 'days_requested' => (int) $s['days_requested'] );

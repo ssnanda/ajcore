@@ -59,3 +59,10 @@ Later (from finance-banking.md, picked up as the 2026 taxes need them)
 - Production: whether the free self-use account has Production access for Transactions.
 - OAuth banks (e.g. Chase): Link should handle them in a popup on desktop. If one demands a redirect URI, set it in
   Settings → Finance and in the Plaid Dashboard.
+
+### Link account selection (2026-12-06)
+
+- Settings → Finance → step 4: account types offered in Plaid Link (`account_types`, default bank + credit; sent as `account_filters`; all four = no filter) and "Name shown in Plaid" (`link_name`, blank = site name → `client_name`).
+- Reconnect uses update mode with `update.account_selection_enabled`, so accounts can be added or dropped on an existing item.
+- Per-account checkboxes in Link depend on the Plaid Dashboard setting Customization → Link → Account Select = "Enabled for multiple accounts". Production consent text may show the Dashboard company/application profile name rather than `client_name`.
+- Save and Test are separate: Test checks the saved keys only.
