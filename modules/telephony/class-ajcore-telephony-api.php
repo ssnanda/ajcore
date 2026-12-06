@@ -132,6 +132,7 @@ class AJCore_Telephony_API {
 		$a['capabilities'] = AJCore_Telephony_Store::unjson( $a['capabilities'] );
 		$a['is_owner']     = AJCore_Telephony_Store::is_owner( $a );
 		$a['missing_scopes'] = AJCore_Telephony_Zoom::missing_scopes( $a['capabilities'] );
+		$a['granted_scopes'] = AJCore_Telephony_Zoom::granted_scopes();
 		unset( $a['lock_owner'] );
 		return $a;
 	}

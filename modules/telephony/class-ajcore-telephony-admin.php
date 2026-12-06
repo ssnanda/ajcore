@@ -158,8 +158,32 @@ class AJCore_Telephony_Admin {
 
 				<?php $missing = AJCore_Telephony_Zoom::missing_scopes( $caps ); ?>
 				<?php if ( $missing ) : ?>
-					<div class="notice notice-warning inline" style="max-width:1170px"><p><strong>Add these scopes to the Zoom app</strong> (<a href="https://marketplace.zoom.us/user/build" target="_blank" rel="noopener noreferrer">Zoom Developers ↗</a> → your app → Scopes), activate it, then Save + connect again:</p>
-						<p><?php echo implode( ' ', array_map( static function ( $m ) { return '<code>' . esc_html( $m ) . '</code>'; }, $missing ) ); // phpcs:ignore ?></p></div>
+					<div class="card" style="max-width:1200px;border-left:4px solid #dba617">
+						<h2 class="title" style="margin-top:0">Missing scopes (<?php echo count( $missing ); ?>)</h2>
+						<p style="margin-top:0"><a href="https://marketplace.zoom.us/user/build" target="_blank" rel="noopener noreferrer">Zoom Developers ↗</a> → your app → Scopes → Add Scopes. Paste each name into the search box, tick it, then Save + connect here. These are read scopes only; keep the Phone write scopes for managing numbers, routing and offboarding.</p>
+						<table class="widefat striped" style="border:0">
+							<?php foreach ( $missing as $row ) : ?>
+								<tr>
+									<td style="width:1%;white-space:nowrap"><code class="ajtel-scope"><?php echo esc_html( $row['scope'] ); ?></code></td>
+									<td style="width:1%"><button type="button" class="button button-small ajtel-copy" data-scope="<?php echo esc_attr( $row['scope'] ); ?>">Copy</button></td>
+									<td style="color:#646970"><?php echo esc_html( implode( ', ', $row['for'] ) ); ?><?php echo $row['either'] ? ' · <em>either this or ' . esc_html( implode( ' / ', $row['either'] ) ) . '</em>' : ''; // phpcs:ignore ?></td>
+								</tr>
+							<?php endforeach; ?>
+						</table>
+					</div>
+					<script>
+					document.querySelectorAll('.ajtel-copy').forEach(function (b) {
+						b.addEventListener('click', function () {
+							navigator.clipboard.writeText(b.dataset.scope).then(function () { var t = b.textContent; b.textContent = 'Copied'; setTimeout(function () { b.textContent = t; }, 1200); });
+						});
+					});
+					</script>
+				<?php endif; ?>
+				<?php $granted = AJCore_Telephony_Zoom::granted_scopes(); ?>
+				<?php if ( $acct && $granted ) : ?>
+					<details class="card" style="max-width:1200px"><summary style="cursor:pointer;font-weight:600">Scopes the app has now (<?php echo count( $granted ); ?>)</summary>
+						<p><?php echo implode( ' ', array_map( static function ( $g ) { return '<code>' . esc_html( $g ) . '</code>'; }, $granted ) ); // phpcs:ignore ?></p>
+					</details>
 				<?php endif; ?>
 				<?php if ( $caps ) : ?>
 					<div class="card" style="max-width:1200px">

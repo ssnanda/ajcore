@@ -194,21 +194,38 @@ class AJCore_Telephony_Zoom {
 		return $out;
 	}
 
-	/** Scope names Zoom said are missing ("does not contain scopes: [a, b]"), across the probe results. */
+	/**
+	 * Scopes Zoom said are missing ("does not contain scopes: [a, b]"; several names in one bracket = any one of them).
+	 * Rows: scope, for (capability labels), either (the other names that would also do).
+	 */
 	public static function missing_scopes( array $caps ) {
-		$out = array();
+		$rows = array();
 		foreach ( $caps as $c ) {
-			if ( ! empty( $c['error'] ) && preg_match( '/scopes?:\s*\[([^\]]+)\]/i', (string) $c['error'], $m ) ) {
-				foreach ( preg_split( '/[\s,]+/', $m[1] ) as $scope ) {
-					if ( '' !== $scope ) {
-						$out[ $scope ] = true;
-					}
+			if ( empty( $c['error'] ) || ! preg_match( '/scopes?:\s*\[([^\]]+)\]/i', (string) $c['error'], $m ) ) {
+				continue;
+			}
+			$names = array_values( array_filter( preg_split( '/[\s,]+/', $m[1] ) ) );
+			foreach ( $names as $scope ) {
+				if ( ! isset( $rows[ $scope ] ) ) {
+					$rows[ $scope ] = array( 'scope' => $scope, 'for' => array(), 'either' => array() );
 				}
+				$label = isset( $c['label'] ) ? (string) $c['label'] : '';
+				if ( '' !== $label && ! in_array( $label, $rows[ $scope ]['for'], true ) ) {
+					$rows[ $scope ]['for'][] = $label;
+				}
+				$rows[ $scope ]['either'] = array_values( array_unique( array_merge( $rows[ $scope ]['either'], array_diff( $names, array( $scope ) ) ) ) );
 			}
 		}
-		$out = array_keys( $out );
-		sort( $out );
-		return $out;
+		ksort( $rows );
+		return array_values( $rows );
+	}
+
+	/** Scopes the current token carries (from the token response), sorted. */
+	public static function granted_scopes() {
+		$s = preg_split( '/\s+/', trim( (string) get_option( 'ajcore_tel_zoom_scopes', '' ) ) );
+		$s = array_values( array_filter( $s ) );
+		sort( $s );
+		return $s;
 	}
 
 	public static function can( $account, $cap ) {
