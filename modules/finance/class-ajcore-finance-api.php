@@ -59,6 +59,7 @@ class AJCore_Finance_API {
 		$add = array(
 			array( 'GET', '/ops/finance/status', 'Settings (no secret), institutions with accounts and balances, recent sync runs, webhook URL.' ),
 			array( 'POST', '/ops/finance/settings', 'Save Plaid credentials and options (owner site).' ),
+			array( 'POST', '/ops/finance/test', 'Check the saved Plaid keys for the selected environment.' ),
 			array( 'POST', '/ops/finance/link-token', 'Plaid Link token: new link, or update mode with item_id (reconnect).' ),
 			array( 'POST', '/ops/finance/link-exchange', 'Exchange the Plaid Link public token; stores the institution and starts the first sync.' ),
 			array( 'POST', '/ops/finance/sync', 'Sync one institution (item_id) or all of this site.' ),
@@ -80,6 +81,7 @@ class AJCore_Finance_API {
 		};
 		$r( '/status', 'GET', 'status' );
 		$r( '/settings', 'POST', 'save_settings' );
+		$r( '/test', 'POST', 'test_keys' );
 		$r( '/link-token', 'POST', 'link_token' );
 		$r( '/link-exchange', 'POST', 'link_exchange' );
 		$r( '/sync', 'POST', 'sync' );
@@ -135,7 +137,6 @@ class AJCore_Finance_API {
 				'runs'        => $runs,
 				'next_sync'   => $next ? gmdate( 'c', $next ) : null,
 				'webhook_url' => AJCore_Finance_Store::webhook_url(),
-				'steps'       => AJCore_Finance_Store::setup_steps(),
 			)
 		);
 	}
@@ -144,8 +145,18 @@ class AJCore_Finance_API {
 		AJCore_Finance_Store::ensure_schema();
 		$in = self::body( $req );
 		$s  = AJCore_Finance_Store::save_settings( $in );
-		AJCore_Finance_Store::log_change( 0, 'settings', array_diff_key( $in, array( 'plaid_secret' => 1 ) ), 'ok', null );
+		AJCore_Finance_Store::log_change( 0, 'settings', array_diff_key( $in, array( 'plaid_secret' => 1, 'plaid_secret_production' => 1 ) ), 'ok', null );
 		return rest_ensure_response( array( 'settings' => $s, 'webhook_url' => AJCore_Finance_Store::webhook_url() ) );
+	}
+
+	/** Check the saved keys for the selected environment: asks Plaid for a link token (creates nothing). */
+	public static function test_keys() {
+		$env = AJCore_Finance_Store::settings()['plaid_env'];
+		$r   = AJCore_Finance_Plaid::link_token();
+		if ( '' !== $r['error'] ) {
+			return new WP_Error( 'fin_plaid', 'Plaid ' . $env . ' rejected the keys: ' . $r['error'], array( 'status' => 400 ) );
+		}
+		return rest_ensure_response( array( 'ok' => true, 'env' => $env, 'message' => 'Plaid ' . $env . ' accepted the client ID and secret.' ) );
 	}
 
 	// ── link ────────────────────────────────────────────────────────────────────

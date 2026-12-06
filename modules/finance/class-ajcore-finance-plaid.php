@@ -18,8 +18,7 @@ class AJCore_Finance_Plaid {
 	}
 
 	public static function configured() {
-		$s = AJCore_Finance_Store::settings();
-		return '' !== $s['plaid_client_id'] && '' !== $s['plaid_secret'];
+		return '' !== AJCore_Finance_Store::settings()['plaid_client_id'] && '' !== AJCore_Finance_Store::secret();
 	}
 
 	/**
@@ -29,9 +28,9 @@ class AJCore_Finance_Plaid {
 	public static function call( $path, array $body ) {
 		$s = AJCore_Finance_Store::settings();
 		if ( ! self::configured() ) {
-			return array( 'status' => 0, 'body' => null, 'error' => 'Plaid client ID and secret are not set (Settings → Finance).', 'error_code' => 'NOT_CONFIGURED' );
+			return array( 'status' => 0, 'body' => null, 'error' => 'Plaid client ID or the ' . $s['plaid_env'] . ' secret is not set (Settings → Finance).', 'error_code' => 'NOT_CONFIGURED' );
 		}
-		$body = array_merge( array( 'client_id' => $s['plaid_client_id'], 'secret' => $s['plaid_secret'] ), $body );
+		$body = array_merge( array( 'client_id' => $s['plaid_client_id'], 'secret' => AJCore_Finance_Store::secret() ), $body );
 		$res  = wp_remote_post(
 			self::base() . $path,
 			array(

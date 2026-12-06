@@ -69,7 +69,8 @@ class AJCore_Finance_Store {
 			'enabled'          => false,
 			'plaid_env'        => 'sandbox', // sandbox | production
 			'plaid_client_id'  => '',
-			'plaid_secret'     => '',        // encrypted
+			'plaid_secret'     => '',        // sandbox secret, encrypted (Plaid uses one client ID, one secret per environment)
+			'plaid_secret_production' => '', // encrypted
 			'redirect_uri'     => '',        // optional; only for OAuth banks that need a full-page redirect (must be listed in the Plaid dashboard)
 			'sync_enabled'     => true,
 			'days_requested'   => 730,
@@ -80,18 +81,28 @@ class AJCore_Finance_Store {
 	public static function settings() {
 		$s = get_option( self::OPTION, array() );
 		$s = wp_parse_args( is_array( $s ) ? $s : array(), self::defaults() );
-		if ( '' !== $s['plaid_secret'] ) {
-			$s['plaid_secret'] = self::decrypt( $s['plaid_secret'] );
+		foreach ( array( 'plaid_secret', 'plaid_secret_production' ) as $k ) {
+			if ( '' !== $s[ $k ] ) {
+				$s[ $k ] = self::decrypt( $s[ $k ] );
+			}
 		}
 		return $s;
+	}
+
+	/** Secret for the selected environment. */
+	public static function secret() {
+		$s = self::settings();
+		return 'production' === $s['plaid_env'] ? $s['plaid_secret_production'] : $s['plaid_secret'];
 	}
 
 	/** Settings for the API: never the secret or the webhook key. */
 	public static function public_settings() {
 		$s                      = self::settings();
-		$s['plaid_secret_set']  = '' !== $s['plaid_secret'];
-		$s['plaid_secret_hint'] = $s['plaid_secret_set'] ? substr( $s['plaid_secret'], 0, 5 ) . '…' : '';
-		unset( $s['plaid_secret'], $s['webhook_key'] );
+		$s['plaid_secret_set']             = '' !== $s['plaid_secret'];
+		$s['plaid_secret_hint']            = $s['plaid_secret_set'] ? substr( $s['plaid_secret'], 0, 5 ) . '…' : '';
+		$s['plaid_secret_production_set']  = '' !== $s['plaid_secret_production'];
+		$s['plaid_secret_production_hint'] = $s['plaid_secret_production_set'] ? substr( $s['plaid_secret_production'], 0, 5 ) . '…' : '';
+		unset( $s['plaid_secret'], $s['plaid_secret_production'], $s['webhook_key'] );
 		return $s;
 	}
 
@@ -99,7 +110,7 @@ class AJCore_Finance_Store {
 		$cur = get_option( self::OPTION, array() );
 		$cur = wp_parse_args( is_array( $cur ) ? $cur : array(), self::defaults() );
 		if ( array_key_exists( 'plaid_client_id', $in ) ) {
-			$cur['plaid_client_id'] = sanitize_text_field( (string) $in['plaid_client_id'] );
+			$cur['plaid_client_id'] = trim( sanitize_text_field( (string) $in['plaid_client_id'] ) );
 		}
 		if ( array_key_exists( 'plaid_env', $in ) ) {
 			$cur['plaid_env'] = 'production' === $in['plaid_env'] ? 'production' : 'sandbox';
@@ -115,8 +126,10 @@ class AJCore_Finance_Store {
 				$cur[ $k ] = ! empty( $in[ $k ] ) && 'false' !== $in[ $k ];
 			}
 		}
-		if ( isset( $in['plaid_secret'] ) && '' !== trim( (string) $in['plaid_secret'] ) ) {
-			$cur['plaid_secret'] = self::encrypt( trim( (string) $in['plaid_secret'] ) );
+		foreach ( array( 'plaid_secret', 'plaid_secret_production' ) as $k ) {
+			if ( isset( $in[ $k ] ) && '' !== trim( (string) $in[ $k ] ) ) {
+				$cur[ $k ] = self::encrypt( trim( (string) $in[ $k ] ) );
+			}
 		}
 		if ( '' === $cur['webhook_key'] ) {
 			$cur['webhook_key'] = wp_generate_password( 32, false, false );
@@ -137,20 +150,6 @@ class AJCore_Finance_Store {
 
 	public static function webhook_key() {
 		return (string) ( get_option( self::OPTION, array() )['webhook_key'] ?? '' );
-	}
-
-	/**
-	 * Setup steps shown in AJOps. dashboard.plaid.com is the stable entry; Keys sits under Developers → Keys
-	 * (dashboard.plaid.com/developers/keys). Each step: text, links[] (label, url).
-	 */
-	public static function setup_steps() {
-		return array(
-			array( 'text' => 'Sign in to the Plaid Dashboard (create the free developer account if needed).', 'links' => array( array( 'label' => 'Plaid Dashboard', 'url' => 'https://dashboard.plaid.com/' ) ) ),
-			array( 'text' => 'Developers → Keys: copy the client_id and the secret for the environment you use (Sandbox for test banks, Production for real ones) into the fields here.', 'links' => array( array( 'label' => 'Plaid Keys', 'url' => 'https://dashboard.plaid.com/developers/keys' ) ) ),
-			array( 'text' => 'Pick the same environment here, enable Finance and Save. Sandbox test login: user_good / pass_good.', 'links' => array( array( 'label' => 'Plaid Sandbox test credentials', 'url' => 'https://plaid.com/docs/sandbox/test-credentials/' ) ) ),
-			array( 'text' => 'Real banks need Production access for the Transactions product. Check its status on the Dashboard home page.', 'links' => array( array( 'label' => 'Plaid Transactions docs', 'url' => 'https://plaid.com/docs/transactions/' ) ) ),
-			array( 'text' => 'Finance → Accounts → Link account. Link one bank or card at a time; Plaid asks for 730 days of history when it is linked (it cannot be raised later without re-linking).', 'links' => array() ),
-		);
 	}
 
 	// ── schema ───────────────────────────────────────────────────────────────────
