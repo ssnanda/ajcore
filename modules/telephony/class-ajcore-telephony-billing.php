@@ -137,7 +137,7 @@ class AJCore_Telephony_Billing {
 				$out['plans'] = 1;
 			}
 		}
-		if ( AJCore_Telephony_Zoom::can( $acct, 'billing_invoices' ) ) {
+		if ( 'no' !== AJCore_Telephony_Zoom::cap_state( $acct, 'billing_invoices' ) ) { // rate_limited: try; a 429 again just imports nothing
 			$r   = AJCore_Telephony_Zoom::list_all( '/accounts/me/billing/invoices', 'invoices', 5 );
 			$new = 0;
 			foreach ( $r['items'] as $inv ) {
@@ -589,10 +589,38 @@ class AJCore_Telephony_Billing {
 			return array( $known ? round( $total, 2 ) : null, $known ? 'estimate' : 'unknown', implode( ', ', $basis ) );
 		}
 		if ( 'number' === $r['kind'] ) {
+			if ( isset( self::included_numbers( (int) $r['account_id'] )[ (string) $r['external_id'] ] ) ) {
+				return array( 0.0, 'estimate', 'Included with the calling plan' );
+			}
 			$k = ( isset( $r['data']['number_type'] ) && 'tollfree' === strtolower( str_replace( array( '-', '_', ' ' ), '', (string) $r['data']['number_type'] ) ) ) && isset( $book['numbers_tollfree'] ) ? 'numbers_tollfree' : 'numbers';
 			return isset( $book[ $k ] ) ? array( round( $book[ $k ]['price'], 2 ), 'estimate', $book[ $k ]['product'] ) : array( null, 'unknown', 'Set a price on a subscription with plan key "numbers"' );
 		}
 		return array( null, 'unknown', '' );
+	}
+
+	/**
+	 * Numbers that come with a calling plan: each plan license on a user or common area includes one number, taken to be
+	 * the holder's first listed number (one per plan). Everything else is an extra number billed on its own.
+	 * Returns external number id => true. Cached per request.
+	 */
+	public static function included_numbers( $account_id ) {
+		static $cache = array();
+		if ( isset( $cache[ $account_id ] ) ) {
+			return $cache[ $account_id ];
+		}
+		$db  = AJCore_Telephony_Store::db();
+		$rt  = AJCore_Telephony_Store::t( 'resources' );
+		$out = array();
+		foreach ( (array) $db->get_col( $db->prepare( "SELECT data FROM `{$rt}` WHERE account_id = %d AND kind IN ('user','common_area') AND removed_at IS NULL", $account_id ) ) as $json ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$d     = AJCore_Telephony_Store::unjson( $json );
+			$plans = isset( $d['calling_plans'] ) ? count( (array) $d['calling_plans'] ) : 0;
+			foreach ( array_slice( (array) ( isset( $d['phone_numbers'] ) ? $d['phone_numbers'] : array() ), 0, $plans ) as $n ) {
+				if ( is_array( $n ) && ! empty( $n['id'] ) ) {
+					$out[ (string) $n['id'] ] = true;
+				}
+			}
+		}
+		return ( $cache[ $account_id ] = $out );
 	}
 
 	public static function summary( $account_id, array $filters = array() ) {
@@ -688,7 +716,7 @@ class AJCore_Telephony_Billing {
 			'by_category'                => $by_cat,
 			'latest_invoice'             => $latest,
 			'plans'                      => $plans,
-			'numbers'                    => array( 'assigned' => (int) ( $nums['assigned'] ?? 0 ), 'unassigned' => (int) ( $nums['unassigned'] ?? 0 ), 'held' => (int) ( $nums['held'] ?? 0 ), 'unit_price' => isset( $book['numbers'] ) ? round( $book['numbers']['price'], 2 ) : null ),
+			'numbers'                    => array( 'assigned' => (int) ( $nums['assigned'] ?? 0 ), 'unassigned' => (int) ( $nums['unassigned'] ?? 0 ), 'held' => (int) ( $nums['held'] ?? 0 ), 'included' => count( self::included_numbers( $account_id ) ), 'extra' => max( 0, (int) ( $nums['assigned'] ?? 0 ) + (int) ( $nums['unassigned'] ?? 0 ) - count( self::included_numbers( $account_id ) ) ), 'unit_price' => isset( $book['numbers'] ) ? round( $book['numbers']['price'], 2 ) : null ),
 			'anomalies'                  => $anomalies,
 			'price_changes'              => array_slice( $changes, 0, 50 ),
 			'renewals'                   => $renewals,

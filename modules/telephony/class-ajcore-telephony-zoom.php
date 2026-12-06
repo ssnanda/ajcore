@@ -171,17 +171,25 @@ class AJCore_Telephony_Zoom {
 		return array( 'items' => $items, 'error' => '', 'status' => 200 );
 	}
 
-	/** Call every probe endpoint; returns key => array( status, ok, error ). */
-	public static function probe() {
+	/**
+	 * Call every probe endpoint; returns key => array( status, ok, error[, rate_limited] ).
+	 * A 429 (Zoom rate limit, still there after call()'s retries) says nothing about access, so the previous result is
+	 * kept and the row is flagged rate_limited instead of being recorded as unavailable.
+	 */
+	public static function probe( array $previous = array() ) {
 		$out = array();
 		foreach ( self::probe_endpoints() as $key => $path ) {
 			$r           = self::call( 'GET', $path );
+			$limited     = 429 === (int) $r['status'];
 			$out[ $key ] = array(
 				'label'  => isset( self::capability_labels()[ $key ] ) ? self::capability_labels()[ $key ] : $key,
 				'status' => $r['status'],
-				'ok'     => $r['status'] >= 200 && $r['status'] < 300,
+				'ok'     => $limited ? ! empty( $previous[ $key ]['ok'] ) : ( $r['status'] >= 200 && $r['status'] < 300 ),
 				'error'  => $r['error'],
 			);
+			if ( $limited ) {
+				$out[ $key ]['rate_limited'] = true;
+			}
 			if ( 'users_me' === $key && $out[ $key ]['ok'] ) {
 				$out[ $key ]['identity'] = array(
 					'name'       => trim( ( isset( $r['body']['first_name'] ) ? $r['body']['first_name'] : '' ) . ' ' . ( isset( $r['body']['last_name'] ) ? $r['body']['last_name'] : '' ) ),
@@ -233,6 +241,44 @@ class AJCore_Telephony_Zoom {
 		return ! empty( $caps[ $cap ]['ok'] );
 	}
 
+	/** ok | rate_limited (Zoom said 429 when last probed; try again later) | no. */
+	public static function cap_state( $account, $cap ) {
+		$caps = AJCore_Telephony_Store::unjson( $account ? $account['capabilities'] : '' );
+		if ( ! empty( $caps[ $cap ]['ok'] ) ) {
+			return 'ok';
+		}
+		return ! empty( $caps[ $cap ]['rate_limited'] ) ? 'rate_limited' : 'no';
+	}
+
+	/** Device brands Zoom accepts as the device type when adding a desk phone (suggestions; free text is allowed). */
+	const DEVICE_TYPES = array( 'Algo', 'AudioCodes', 'Cisco', 'CyberData', 'Grandstream', 'Poly', 'Yealink', 'Other' );
+
+	/**
+	 * Add (provision) a desk phone or ATA. Zoom: POST /phone/devices. Returns array( ok, message, zoom device id ).
+	 * The MAC is sent as 12 hex characters without separators.
+	 */
+	public static function add_device( array $p ) {
+		$mac  = strtolower( preg_replace( '/[^0-9a-fA-F]/', '', (string) ( isset( $p['mac_address'] ) ? $p['mac_address'] : '' ) ) );
+		$name = sanitize_text_field( (string) ( isset( $p['display_name'] ) ? $p['display_name'] : '' ) );
+		$type = sanitize_text_field( (string) ( isset( $p['type'] ) ? $p['type'] : '' ) );
+		if ( 12 !== strlen( $mac ) ) {
+			return array( false, 'The MAC address must have 12 hex digits.', '' );
+		}
+		if ( '' === $name || '' === $type ) {
+			return array( false, 'Display name and brand are required.', '' );
+		}
+		$body = array( 'mac_address' => $mac, 'display_name' => $name, 'type' => $type );
+		foreach ( array( 'model', 'provision_template_id', 'assigned_to' ) as $k ) {
+			$v = sanitize_text_field( (string) ( isset( $p[ $k ] ) ? $p[ $k ] : '' ) );
+			if ( '' !== $v ) {
+				$body[ $k ] = $v;
+			}
+		}
+		$r  = self::call( 'POST', '/phone/devices', $body );
+		$ok = '' === $r['error'];
+		return array( $ok, $ok ? 'Zoom added the device (HTTP ' . $r['status'] . ').' : 'Zoom refused: ' . $r['error'], $ok && isset( $r['body']['id'] ) ? (string) $r['body']['id'] : '', $body, $r );
+	}
+
 	// ── write actions ───────────────────────────────────────────────────────────
 
 	/**
@@ -264,6 +310,7 @@ class AJCore_Telephony_Zoom {
 				'assign_extension'   => array( 'label' => 'Assign to extension', 'cap' => 'devices', 'fields' => array( 'extension_id' ), 'reversible' => true ),
 				'unassign_extension' => array( 'label' => 'Unassign extension', 'cap' => 'devices', 'fields' => array( 'extension_id' ), 'reversible' => true, 'effects' => array( 'stops_service', 'frees_entitlement' ) ),
 				'reboot'             => array( 'label' => 'Reboot', 'cap' => 'devices', 'reversible' => true ),
+				'delete_device'      => array( 'label' => 'Remove device from Zoom', 'cap' => 'devices', 'reversible' => false, 'effects' => array( 'stops_service' ) ),
 				'reclaim'            => array( 'label' => 'Collect the physical phone', 'mode' => 'manual', 'reversible' => true ),
 			),
 			'common_area'       => array(
@@ -405,6 +452,8 @@ class AJCore_Telephony_Zoom {
 				return is_wp_error( $e ) ? $e : array( 'DELETE', "/phone/devices/{$id}/extensions/" . rawurlencode( $e ), null );
 			case 'device:reboot':
 				return array( 'POST', "/phone/devices/{$id}/reboot", null );
+			case 'device:delete_device':
+				return array( 'DELETE', "/phone/devices/{$id}", null );
 			case 'common_area:update_common_area':
 				return $patch ? array( 'PATCH', "/phone/common_areas/{$id}", $patch ) : new WP_Error( 'tel_param', 'JSON is missing or invalid.' );
 			case 'call_queue:update_queue':

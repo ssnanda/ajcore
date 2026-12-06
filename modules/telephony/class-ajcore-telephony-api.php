@@ -62,6 +62,7 @@ class AJCore_Telephony_API {
 			array( 'POST', '/ops/telephony/(settings|connect|sync)', 'Save settings / credentials; connect and probe; run a sync now (owner site only).' ),
 			array( 'GET', '/ops/telephony/resources', 'Inventory: kind, q (tenant, suite, number, extension, user, device), designation, status, site.' ),
 			array( 'GET|POST', '/ops/telephony/resources/{id}(/action|/hold)', 'Detail (live=1 reads Zoom), run a supported Zoom action, set a number hold.' ),
+			array( 'GET|POST', '/ops/telephony/devices(/refresh)', 'Desk phones / ATAs with online status; add (provision) a device; re-read device status from Zoom.' ),
 			array( 'GET|POST', '/ops/telephony/assignments(/{id})', 'Effective-dated tenant / internal / shared designations; end one.' ),
 			array( 'GET', '/ops/telephony/scopes', 'Assignment scopes an extension offers for a customer (AJCore-RA: suite leases).' ),
 			array( 'GET', '/ops/telephony/customer/{id}', 'Telephone services of a customer with known costs (actual / estimate / unknown).' ),
@@ -91,6 +92,9 @@ class AJCore_Telephony_API {
 		$r( '/resources/(?P<id>\d+)', 'GET', 'resource' );
 		$r( '/resources/(?P<id>\d+)/action', 'POST', 'resource_action' );
 		$r( '/resources/(?P<id>\d+)/hold', 'POST', 'resource_hold' );
+		$r( '/devices', 'GET', 'devices' );
+		$r( '/devices', 'POST', 'device_create' );
+		$r( '/devices/refresh', 'POST', 'devices_refresh' );
 		$r( '/assignments', 'GET', 'assignments' );
 		$r( '/assignments', 'POST', 'assign' );
 		$r( '/assignments/(?P<id>\d+)', 'POST', 'assignment_update' );
@@ -386,6 +390,12 @@ class AJCore_Telephony_API {
 			return rest_ensure_response( array( 'result' => 'manual', 'message' => 'Recorded as done in the Zoom portal. Nothing was sent to Zoom.', 'resource' => $r ) );
 		}
 		$res = AJCore_Telephony_Offboarding::zoom_action( $acct, $r, $action, $params, 'ops' );
+		if ( 'done' === $res[0] && 'delete_device' === $action ) {
+			// Gone from Zoom: keep the row (history, designations) but mark it removed now rather than at the next sync.
+			$now = AJCore_Telephony_Store::now();
+			AJCore_Telephony_Store::db()->update( AJCore_Telephony_Store::t( 'resources' ), array( 'removed_at' => $now, 'changed_at' => $now ), array( 'id' => $r['id'] ) );
+			return rest_ensure_response( array( 'result' => 'done', 'message' => $res[1], 'resource' => AJCore_Telephony_Store::resource( $r['id'] ) ) );
+		}
 		if ( 'done' === $res[0] ) {
 			$r = AJCore_Telephony_Offboarding::refresh_resource( $r['id'] );
 			if ( ! empty( $params['number_id'] ) ) {
@@ -396,6 +406,57 @@ class AJCore_Telephony_API {
 			}
 		}
 		return rest_ensure_response( array( 'result' => $res[0], 'message' => $res[1], 'resource' => $r ) );
+	}
+
+	// ── devices ─────────────────────────────────────────────────────────────────
+
+	/** What the Devices screen needs besides the rows: brands, provision templates, extensions to assign, capability. */
+	public static function devices() {
+		$acct = self::acct_or_error();
+		if ( is_wp_error( $acct ) ) {
+			return $acct;
+		}
+		$db  = AJCore_Telephony_Store::db();
+		$rt  = AJCore_Telephony_Store::t( 'resources' );
+		$id  = (int) $acct['id'];
+		$tpl = $db->get_results( $db->prepare( "SELECT external_id, name FROM `{$rt}` WHERE account_id = %d AND kind = 'provision_template' AND removed_at IS NULL ORDER BY name", $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$ext = array();
+		foreach ( (array) $db->get_results( $db->prepare( "SELECT kind, external_id, name, extension, data FROM `{$rt}` WHERE account_id = %d AND kind IN ('user','common_area') AND removed_at IS NULL ORDER BY name", $id ), ARRAY_A ) as $row ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$d     = AJCore_Telephony_Store::unjson( $row['data'] );
+			$ext[] = array( 'id' => ! empty( $d['extension_id'] ) ? (string) $d['extension_id'] : $row['external_id'], 'name' => $row['name'], 'extension' => $row['extension'], 'kind' => $row['kind'] );
+		}
+		return rest_ensure_response(
+			array(
+				'types'      => AJCore_Telephony_Zoom::DEVICE_TYPES,
+				'templates'  => $tpl,
+				'extensions' => $ext,
+				'can_write'  => AJCore_Telephony_Zoom::can( $acct, 'devices' ) && AJCore_Telephony_Store::is_owner( $acct ),
+				'probed_at'  => $acct['probed_at'],
+			)
+		);
+	}
+
+	public static function device_create( WP_REST_Request $req ) {
+		$acct = self::acct_or_error();
+		if ( is_wp_error( $acct ) ) {
+			return $acct;
+		}
+		$own = self::owner_or_error( $acct );
+		if ( is_wp_error( $own ) ) {
+			return $own;
+		}
+		$res = AJCore_Telephony_Zoom::add_device( self::body( $req ) );
+		AJCore_Telephony_Store::log_change( (int) $acct['id'], 0, 'ops:add_device', isset( $res[3] ) ? $res[3] : self::body( $req ), null, null, $res[0] ? 'ok' : 'failed', isset( $res[4] ) ? array( 'status' => $res[4]['status'], 'body' => $res[4]['body'], 'error' => $res[4]['error'] ) : array( 'error' => $res[1] ) );
+		if ( ! $res[0] ) {
+			return new WP_Error( 'tel_zoom', $res[1], array( 'status' => 400 ) );
+		}
+		$sync = AJCore_Telephony_Sync::refresh_devices();
+		return rest_ensure_response( array( 'result' => 'done', 'message' => $res[1] . ( is_wp_error( $sync ) ? ' Refresh failed: ' . $sync->get_error_message() : '' ), 'device_id' => $res[2] ) );
+	}
+
+	public static function devices_refresh() {
+		$r = AJCore_Telephony_Sync::refresh_devices();
+		return is_wp_error( $r ) ? new WP_Error( $r->get_error_code(), $r->get_error_message(), array( 'status' => 409 ) ) : rest_ensure_response( array( 'counts' => $r ) );
 	}
 
 	/** Local hold on a number: '' (none), retain, quarantine, released (manual release done; needs confirm). */
@@ -586,7 +647,7 @@ class AJCore_Telephony_API {
 				'summary'       => AJCore_Telephony_Billing::summary( $id, array( 'from' => sanitize_text_field( (string) $req->get_param( 'from' ) ), 'to' => sanitize_text_field( (string) $req->get_param( 'to' ) ) ) ),
 				'categories'    => AJCore_Telephony_Billing::CATEGORIES,
 				'line_types'    => AJCore_Telephony_Billing::LINE_TYPES,
-				'billing_api'   => AJCore_Telephony_Zoom::can( $acct, 'billing_invoices' ),
+				'billing_api'   => AJCore_Telephony_Zoom::cap_state( $acct, 'billing_invoices' ),
 				'plans_doc'     => isset( AJCore_Telephony_Store::unjson( $acct['identity'] )['billing_plans'] ) ? AJCore_Telephony_Store::unjson( $acct['identity'] )['billing_plans'] : null,
 			)
 		);

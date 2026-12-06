@@ -154,3 +154,10 @@ have not been exercised yet. If one fails, Zoom's message appears on the step an
 - List keys: `common_areas`, `setting_templates`/`templates`, `provision_templates`, and `call_logs` for call history
 - Billing API: `/accounts/me/plans` and `/accounts/me/billing/invoices` (expected to be unavailable on a direct account)
 - Number release and port-out are manual Zoom-portal steps by design; no API call is made.
+- Add device: `POST /phone/devices` with `mac_address` (12 hex, no separators), `display_name`, `type` (brand), optional `model`, `provision_template_id`, `assigned_to` (extension id). Remove device: `DELETE /phone/devices/{id}`.
+- Device online status comes from `status` (online / offline) in the device list; Devices → Refresh status re-reads only the device lists.
+
+### Notes from the first sync (2026-12-05)
+
+- A 429 during the probe no longer records the capability as unavailable: the previous result is kept and flagged `rate_limited` (billing API).
+- Each calling-plan license includes one number, taken to be the holder's first listed number. The rest show as extra numbers (Billing → Licenses and numbers). Price them with a `numbers` subscription.

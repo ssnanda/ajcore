@@ -90,7 +90,7 @@ class AJCore_Telephony_Sync {
 		if ( $acct && ! AJCore_Telephony_Store::is_owner( $acct ) ) {
 			return new WP_Error( 'tel_owner', 'This Zoom account is managed from ' . $acct['owner_site'] . '. Connect it there.' );
 		}
-		$probe    = AJCore_Telephony_Zoom::probe();
+		$probe    = AJCore_Telephony_Zoom::probe( $acct ? AJCore_Telephony_Store::unjson( $acct['capabilities'] ) : array() );
 		$identity = isset( $probe['users_me']['identity'] ) ? $probe['users_me']['identity'] : array();
 		$identity['scopes'] = (string) get_option( 'ajcore_tel_zoom_scopes', '' );
 		$row = array(
@@ -150,62 +150,11 @@ class AJCore_Telephony_Sync {
 		$errors = array();
 		try {
 			// Re-probe each run so capability changes in Zoom show up without reconnecting.
-			$probe = AJCore_Telephony_Zoom::probe();
+			$probe = AJCore_Telephony_Zoom::probe( AJCore_Telephony_Store::unjson( $acct['capabilities'] ) );
 			$db->update( AJCore_Telephony_Store::t( 'accounts' ), array( 'capabilities' => AJCore_Telephony_Store::json( $probe ), 'probed_at' => $now ), array( 'id' => $account_id ) );
 			$acct['capabilities'] = AJCore_Telephony_Store::json( $probe );
 
-			$seen = array(); // kind => [external ids] for kinds fetched completely
-			foreach ( self::kinds() as $key => $def ) {
-				list( $kind, $cap, $path, $keys ) = $def;
-				if ( ! AJCore_Telephony_Zoom::can( $acct, $cap ) ) {
-					continue;
-				}
-				$items = null;
-				$err   = '';
-				foreach ( $keys as $k ) {
-					$r = AJCore_Telephony_Zoom::list_all( $path, $k );
-					if ( '' !== $r['error'] ) {
-						$err = $r['error'];
-						break;
-					}
-					if ( $r['items'] || $k === end( $keys ) ) {
-						$items = $r['items'];
-						break;
-					}
-				}
-				if ( null === $items ) {
-					$errors[] = $key . ': ' . $err;
-					$seen[ $kind ] = false; // incomplete: do not mark anything removed
-					continue;
-				}
-				if ( ! isset( $seen[ $kind ] ) ) {
-					$seen[ $kind ] = array();
-				}
-				foreach ( $items as $item ) {
-					$item = self::enrich( $kind, $item, $errors );
-					$norm = self::normalize( $kind, $item );
-					if ( '' === $norm['external_id'] ) {
-						continue;
-					}
-					$res = self::upsert( $account_id, $kind, $norm, $item, $now );
-					$counts[ $kind ][ $res ] = ( isset( $counts[ $kind ][ $res ] ) ? $counts[ $kind ][ $res ] : 0 ) + 1;
-					if ( false !== $seen[ $kind ] ) {
-						$seen[ $kind ][] = $norm['external_id'];
-					}
-				}
-				if ( 'calling_plan' === $kind ) {
-					AJCore_Telephony_Billing::sync_plans_to_subscriptions( $account_id, $items );
-				}
-			}
-			foreach ( $seen as $kind => $ids ) {
-				if ( false === $ids ) {
-					continue;
-				}
-				$removed = self::mark_removed( $account_id, $kind, $ids, $now );
-				if ( $removed ) {
-					$counts[ $kind ]['removed'] = $removed;
-				}
-			}
+			self::fetch_kinds( $acct, null, $counts, $errors, $now );
 			$usage = self::usage_summary( $acct );
 			if ( $usage ) {
 				$identity          = AJCore_Telephony_Store::unjson( $acct['identity'] );
@@ -228,6 +177,82 @@ class AJCore_Telephony_Sync {
 		$db->update( AJCore_Telephony_Store::t( 'accounts' ), $upd, array( 'id' => $account_id ) );
 		self::unlock( $account_id );
 		return $db->get_row( $db->prepare( 'SELECT * FROM `' . AJCore_Telephony_Store::t( 'sync_runs' ) . '` WHERE id = %d', $run_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+	}
+
+	/**
+	 * Fetch the given sync keys (null = all) and upsert; a kind fetched completely marks missing rows removed.
+	 */
+	private static function fetch_kinds( $acct, $only, array &$counts, array &$errors, $now ) {
+		$seen = array(); // kind => [external ids] for kinds fetched completely
+		foreach ( self::kinds() as $key => $def ) {
+			if ( null !== $only && ! in_array( $key, $only, true ) ) {
+				continue;
+			}
+			list( $kind, $cap, $path, $keys ) = $def;
+			if ( ! AJCore_Telephony_Zoom::can( $acct, $cap ) ) {
+				continue;
+			}
+			$items = null;
+			$err   = '';
+			foreach ( $keys as $k ) {
+				$r = AJCore_Telephony_Zoom::list_all( $path, $k );
+				if ( '' !== $r['error'] ) {
+					$err = $r['error'];
+					break;
+				}
+				if ( $r['items'] || $k === end( $keys ) ) {
+					$items = $r['items'];
+					break;
+				}
+			}
+			if ( null === $items ) {
+				$errors[] = $key . ': ' . $err;
+				$seen[ $kind ] = false; // incomplete: do not mark anything removed
+				continue;
+			}
+			if ( ! isset( $seen[ $kind ] ) ) {
+				$seen[ $kind ] = array();
+			}
+			foreach ( $items as $item ) {
+				$item = self::enrich( $kind, $item, $errors );
+				$norm = self::normalize( $kind, $item );
+				if ( '' === $norm['external_id'] ) {
+					continue;
+				}
+				$res = self::upsert( (int) $acct['id'], $kind, $norm, $item, $now );
+				$counts[ $kind ][ $res ] = ( isset( $counts[ $kind ][ $res ] ) ? $counts[ $kind ][ $res ] : 0 ) + 1;
+				if ( false !== $seen[ $kind ] ) {
+					$seen[ $kind ][] = $norm['external_id'];
+				}
+			}
+			if ( 'calling_plan' === $kind ) {
+				AJCore_Telephony_Billing::sync_plans_to_subscriptions( (int) $acct['id'], $items );
+			}
+		}
+		foreach ( $seen as $kind => $ids ) {
+			if ( false === $ids ) {
+				continue;
+			}
+			$removed = self::mark_removed( (int) $acct['id'], $kind, $ids, $now );
+			if ( $removed ) {
+				$counts[ $kind ]['removed'] = $removed;
+			}
+		}
+	}
+
+	/**
+	 * Re-read devices only (online/offline changes often). Owner site only; no lock, since it touches device rows alone.
+	 * Returns counts, or WP_Error.
+	 */
+	public static function refresh_devices() {
+		$acct = AJCore_Telephony_Store::zoom_account();
+		if ( ! $acct || ! AJCore_Telephony_Store::is_owner( $acct ) ) {
+			return new WP_Error( 'tel_owner', 'Devices are refreshed on the site that holds the Zoom credentials.' );
+		}
+		$counts = array();
+		$errors = array();
+		self::fetch_kinds( $acct, array( 'device_a', 'device_u' ), $counts, $errors, AJCore_Telephony_Store::now() );
+		return $errors ? new WP_Error( 'tel_sync', implode( '; ', $errors ) ) : $counts;
 	}
 
 	/** Membership lists are separate calls in Zoom; fold them into the item so routing and offboarding can see them. */
