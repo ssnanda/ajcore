@@ -381,11 +381,12 @@ class AJCore_Finance_Sync {
 	}
 
 	/** Plaid account_id => our account id, for one item. */
+	/** external_id → account id; 0 for an account staff removed (its transactions are skipped). */
 	private static function account_map( $item_id ) {
 		$db  = AJCore_Finance_Store::db();
 		$out = array();
-		foreach ( (array) $db->get_results( $db->prepare( 'SELECT id, external_id FROM `' . AJCore_Finance_Store::t( 'accounts' ) . "` WHERE item_id = %d", $item_id ), ARRAY_A ) as $a ) { // phpcs:ignore WordPress.DB.PreparedSQL
-			$out[ $a['external_id'] ] = (int) $a['id'];
+		foreach ( (array) $db->get_results( $db->prepare( 'SELECT id, external_id, excluded_at FROM `' . AJCore_Finance_Store::t( 'accounts' ) . "` WHERE item_id = %d", $item_id ), ARRAY_A ) as $a ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$out[ $a['external_id'] ] = $a['excluded_at'] ? 0 : (int) $a['id'];
 		}
 		return $out;
 	}
@@ -393,14 +394,14 @@ class AJCore_Finance_Sync {
 	private static function upsert_txn( array $item, array $t, array $map, array &$counts, $kind ) {
 		$ext = (string) ( $t['transaction_id'] ?? '' );
 		$acc = (string) ( $t['account_id'] ?? '' );
-		if ( '' === $ext || '' === $acc ) {
-			return $map;
+		if ( '' === $ext || '' === $acc || ( isset( $map[ $acc ] ) && 0 === $map[ $acc ] ) ) {
+			return $map; // removed by staff: not imported again
 		}
 		if ( ! isset( $map[ $acc ] ) ) {
 			// Account appeared after the last accounts read (rare): re-read accounts once.
 			self::refresh_accounts( $item );
 			$map = self::account_map( (int) $item['id'] );
-			if ( ! isset( $map[ $acc ] ) ) {
+			if ( empty( $map[ $acc ] ) ) {
 				return $map;
 			}
 		}
@@ -444,6 +445,7 @@ class AJCore_Finance_Sync {
 		// The pending row this one replaces (if Plaid's removal of it comes later or never), flagged now.
 		if ( '' !== $row['pending_external_id'] ) {
 			$db->query( $db->prepare( "UPDATE `{$tbl}` SET removed_at = %s, removed_reason = 'posted' WHERE source = 'plaid' AND external_id = %s AND removed_at IS NULL", $now, $row['pending_external_id'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			AJCore_Finance_Store::carry_edits( 'plaid', $row['pending_external_id'], $ext );
 		}
 		return $map;
 	}

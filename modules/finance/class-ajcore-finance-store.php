@@ -18,7 +18,21 @@ class AJCore_Finance_Store {
 
 	const OPTION        = 'ajcore_finance';
 	const SCHEMA_OPTION = 'ajcore_finance_schema';
-	const SCHEMA        = 2; // 2: accounts.institution (SimpleFIN: one item covers several institutions)
+	const SCHEMA        = 4; // 2: accounts.institution (SimpleFIN). 3: our own txn category/memo/kind, accounts.excluded_at. 4: entities + accounts.entity_id
+
+	/**
+	 * Transaction kinds staff can set. Blank = automatic: money out is an expense, money in is income.
+	 * Plaid and SimpleFIN are read-only, so these live only here and never go back to the bank.
+	 */
+	const KINDS = array( 'expense', 'income', 'transfer', 'ignore' );
+
+	/** Starting category list (Schedule E / small-business style); any text is accepted and used ones are offered too. */
+	const DEFAULT_CATEGORIES = array(
+		'Advertising', 'Auto & travel', 'Bank fees', 'Cleaning & maintenance', 'Commissions', 'Contractors', 'Insurance',
+		'Interest (mortgage / loan)', 'Legal & professional', 'Meals', 'Management fees', 'Office supplies', 'Payroll',
+		'Phone & internet', 'Rent paid', 'Repairs', 'Software & subscriptions', 'Supplies', 'Taxes & licenses',
+		'Utilities', 'Owner draw', 'Personal', 'Rent received', 'Other income', 'Other expense',
+	);
 
 	public static function db() {
 		if ( function_exists( 'ajcore_get_portal_db' ) ) {
@@ -215,6 +229,8 @@ class AJCore_Finance_Store {
 				balance_limit DECIMAL(14,2) NULL,
 				balance_at DATETIME NULL,
 				hidden TINYINT(1) NOT NULL DEFAULT 0,
+				excluded_at DATETIME NULL,
+				entity_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
 				data LONGTEXT NULL,
 				first_seen DATETIME NOT NULL,
 				last_seen DATETIME NOT NULL,
@@ -240,6 +256,11 @@ class AJCore_Finance_Store {
 				category_detailed VARCHAR(128) NOT NULL DEFAULT '',
 				payment_channel VARCHAR(32) NOT NULL DEFAULT '',
 				pending TINYINT(1) NOT NULL DEFAULT 0,
+				category VARCHAR(128) NOT NULL DEFAULT '',
+				memo TEXT NULL,
+				kind VARCHAR(16) NOT NULL DEFAULT '',
+				edited_at DATETIME NULL,
+				edited_by VARCHAR(191) NOT NULL DEFAULT '',
 				data LONGTEXT NULL,
 				hash CHAR(40) NOT NULL DEFAULT '',
 				first_seen DATETIME NOT NULL,
@@ -252,6 +273,16 @@ class AJCore_Finance_Store {
 				KEY posted_date (posted_date),
 				KEY merchant (merchant),
 				KEY pending_ext (pending_external_id)",
+			// Businesses that own accounts (entered in Settings → Finance; names are data, never code).
+			'entities'     => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				name VARCHAR(191) NOT NULL,
+				short_name VARCHAR(64) NOT NULL DEFAULT '',
+				tax_id_last4 VARCHAR(8) NOT NULL DEFAULT '',
+				notes TEXT NULL,
+				sort INT NOT NULL DEFAULT 0,
+				created_at DATETIME NOT NULL,
+				archived_at DATETIME NULL,
+				PRIMARY KEY (id)",
 			'sync_runs'    => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 				item_id BIGINT UNSIGNED NOT NULL,
 				site VARCHAR(191) NOT NULL DEFAULT '',
@@ -279,9 +310,21 @@ class AJCore_Finance_Store {
 			$db->query( 'CREATE TABLE IF NOT EXISTS `' . self::t( $name ) . "` ( {$cols} ) {$c}" ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 		}
 		// Columns added after a table was first created.
-		$acc = self::t( 'accounts' );
-		if ( ! $db->get_var( $db->prepare( "SHOW COLUMNS FROM `{$acc}` LIKE %s", 'institution' ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
-			$db->query( "ALTER TABLE `{$acc}` ADD COLUMN institution VARCHAR(191) NOT NULL DEFAULT '' AFTER name" ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$add = array(
+			array( 'accounts', 'institution', "VARCHAR(191) NOT NULL DEFAULT '' AFTER name" ),
+			array( 'accounts', 'excluded_at', 'DATETIME NULL AFTER hidden' ),
+			array( 'accounts', 'entity_id', 'BIGINT UNSIGNED NOT NULL DEFAULT 0 AFTER excluded_at' ),
+			array( 'transactions', 'category', "VARCHAR(128) NOT NULL DEFAULT '' AFTER pending" ),
+			array( 'transactions', 'memo', 'TEXT NULL AFTER category' ),
+			array( 'transactions', 'kind', "VARCHAR(16) NOT NULL DEFAULT '' AFTER memo" ),
+			array( 'transactions', 'edited_at', 'DATETIME NULL AFTER kind' ),
+			array( 'transactions', 'edited_by', "VARCHAR(191) NOT NULL DEFAULT '' AFTER edited_at" ),
+		);
+		foreach ( $add as list( $table, $col, $def ) ) {
+			$tn = self::t( $table );
+			if ( ! $db->get_var( $db->prepare( "SHOW COLUMNS FROM `{$tn}` LIKE %s", $col ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
+				$db->query( "ALTER TABLE `{$tn}` ADD COLUMN {$col} {$def}" ); // phpcs:ignore WordPress.DB.PreparedSQL
+			}
 		}
 		update_option( self::SCHEMA_OPTION, self::SCHEMA, false );
 		return $done = true;
@@ -319,11 +362,38 @@ class AJCore_Finance_Store {
 		$a['id']      = (int) $a['id'];
 		$a['item_id'] = (int) $a['item_id'];
 		$a['hidden']  = (bool) $a['hidden'];
+		$a['entity_id'] = isset( $a['entity_id'] ) ? (int) $a['entity_id'] : 0;
 		foreach ( array( 'balance_current', 'balance_available', 'balance_limit' ) as $k ) {
 			$a[ $k ] = null === $a[ $k ] ? null : (float) $a[ $k ];
 		}
 		unset( $a['data'] );
 		return $a;
+	}
+
+	public static function entities( $with_archived = false ) {
+		$rows = (array) self::db()->get_results( 'SELECT * FROM `' . self::t( 'entities' ) . '`' . ( $with_archived ? '' : ' WHERE archived_at IS NULL' ) . ' ORDER BY sort, name', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		return array_map( static function ( $e ) {
+			$e['id']   = (int) $e['id'];
+			$e['sort'] = (int) $e['sort'];
+			return $e;
+		}, $rows );
+	}
+
+	/** Accounts removed by staff (Remove & purge): their transactions are not imported again. */
+	public static function excluded_accounts() {
+		$db = self::db();
+		return array_map( 'intval', (array) $db->get_col( 'SELECT id FROM `' . self::t( 'accounts' ) . '` WHERE excluded_at IS NOT NULL' ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+	}
+
+	/** A replacing row (posted for pending) inherits what staff set on the row it replaces, unless it has its own. */
+	public static function carry_edits( $source, $from_ext, $to_ext ) {
+		$db  = self::db();
+		$tbl = self::t( 'transactions' );
+		$old = $db->get_row( $db->prepare( "SELECT category, memo, kind, edited_at, edited_by FROM `{$tbl}` WHERE source = %s AND external_id = %s", $source, $from_ext ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		if ( ! $old || ( '' === $old['category'] && '' === (string) $old['memo'] && '' === $old['kind'] ) ) {
+			return;
+		}
+		$db->query( $db->prepare( "UPDATE `{$tbl}` SET category = IF(category = '', %s, category), memo = IF(memo IS NULL OR memo = '', %s, memo), kind = IF(kind = '', %s, kind), edited_at = COALESCE(edited_at, %s), edited_by = IF(edited_by = '', %s, edited_by) WHERE source = %s AND external_id = %s", $old['category'], (string) $old['memo'], $old['kind'], $old['edited_at'] ? $old['edited_at'] : self::now(), $old['edited_by'], $source, $to_ext ) ); // phpcs:ignore WordPress.DB.PreparedSQL
 	}
 
 	public static function log_change( $item_id, $action, $request, $result, $response ) {

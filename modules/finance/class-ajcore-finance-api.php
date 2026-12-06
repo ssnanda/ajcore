@@ -66,7 +66,11 @@ class AJCore_Finance_API {
 			array( 'POST', '/ops/finance/sync', 'Sync one institution (item_id) or all of this site.' ),
 			array( 'POST', '/ops/finance/items/{id}/remove', 'Disconnect an institution at Plaid; its accounts and transactions stay.' ),
 			array( 'POST', '/ops/finance/accounts/{id}', 'Nickname / hide an account.' ),
-			array( 'GET', '/ops/finance/transactions', 'Posted transactions (pending=1 adds pending): account_id, from, to, q, removed=1, limit, offset.' ),
+			array( 'POST', '/ops/finance/entities', 'Create / rename / archive an entity (business) that owns accounts.' ),
+			array( 'POST', '/ops/finance/accounts/{id}/purge', 'Remove an account and delete its transactions here (confirm: true); not imported again.' ),
+			array( 'POST', '/ops/finance/accounts/{id}/restore', 'Undo a purge; history is re-read.' ),
+			array( 'GET', '/ops/finance/transactions', 'Posted transactions (pending=1 adds pending): entity_id, account_id, from, to, q, kinds (expense,income,transfer,ignore), uncategorized=1, category, removed=1, limit, offset; plus dashboard totals.' ),
+			array( 'POST', '/ops/finance/transactions/update', 'Set category / memo / kind on ids[] (stored here only; banks are read-only).' ),
 		);
 		foreach ( $add as $a ) {
 			$c[] = array( 'surface' => 'OPS', 'method' => $a[0], 'path' => $a[1], 'auth' => 'Admin', 'purpose' => $a[2], 'app' => 'OPS finance' );
@@ -89,7 +93,11 @@ class AJCore_Finance_API {
 		$r( '/sync', 'POST', 'sync' );
 		$r( '/items/(?P<id>\d+)/remove', 'POST', 'item_remove' );
 		$r( '/accounts/(?P<id>\d+)', 'POST', 'account_update' );
+		$r( '/entities', 'POST', 'entity_save' );
+		$r( '/accounts/(?P<id>\d+)/purge', 'POST', 'account_purge' );
+		$r( '/accounts/(?P<id>\d+)/restore', 'POST', 'account_restore' );
 		$r( '/transactions', 'GET', 'transactions' );
+		$r( '/transactions/update', 'POST', 'transactions_update' );
 		register_rest_route( $ns, '/finance/plaid-webhook', array( 'methods' => 'POST', 'callback' => array( 'AJCore_Finance_Sync', 'webhook' ), 'permission_callback' => '__return_true' ) );
 	}
 
@@ -139,6 +147,7 @@ class AJCore_Finance_API {
 					return 'simplefin' === $i['provider'] && ! $i['removed_at'];
 				} ),
 				'items'       => $items,
+				'entities'    => AJCore_Finance_Store::entities( true ),
 				'runs'        => $runs,
 				'next_sync'   => $next ? gmdate( 'c', $next ) : null,
 				'webhook_url' => AJCore_Finance_Store::webhook_url(),
@@ -228,6 +237,9 @@ class AJCore_Finance_API {
 		if ( array_key_exists( 'hidden', $in ) ) {
 			$upd['hidden'] = ! empty( $in['hidden'] ) ? 1 : 0;
 		}
+		if ( array_key_exists( 'entity_id', $in ) ) {
+			$upd['entity_id'] = max( 0, (int) $in['entity_id'] ); // 0 = no entity
+		}
 		if ( ! $upd || ! $db->get_var( $db->prepare( "SELECT id FROM `{$tbl}` WHERE id = %d", $id ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
 			return new WP_Error( 'fin_param', 'Nothing to change or not found.', array( 'status' => 400 ) );
 		}
@@ -236,7 +248,136 @@ class AJCore_Finance_API {
 		return rest_ensure_response( array( 'account' => AJCore_Finance_Store::account_out( $db->get_row( $db->prepare( "SELECT * FROM `{$tbl}` WHERE id = %d", $id ), ARRAY_A ) ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL
 	}
 
+	/**
+	 * Create / update / archive an entity (a business that owns accounts). Body: id (update), name, short_name,
+	 * tax_id_last4, notes, sort, archived (bool). Archiving keeps its accounts' link; it just leaves the pickers.
+	 */
+	public static function entity_save( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db  = AJCore_Finance_Store::db();
+		$et  = AJCore_Finance_Store::t( 'entities' );
+		$in  = self::body( $req );
+		$id  = (int) ( $in['id'] ?? 0 );
+		$row = array();
+		foreach ( array( 'name' => 191, 'short_name' => 64 ) as $k => $len ) {
+			if ( array_key_exists( $k, $in ) ) {
+				$row[ $k ] = substr( sanitize_text_field( (string) $in[ $k ] ), 0, $len );
+			}
+		}
+		if ( array_key_exists( 'tax_id_last4', $in ) ) {
+			$row['tax_id_last4'] = substr( preg_replace( '/\D+/', '', (string) $in['tax_id_last4'] ), -4 ); // last 4 only, never a full EIN/SSN
+		}
+		if ( array_key_exists( 'notes', $in ) ) {
+			$row['notes'] = sanitize_textarea_field( (string) $in['notes'] );
+		}
+		if ( array_key_exists( 'sort', $in ) ) {
+			$row['sort'] = (int) $in['sort'];
+		}
+		if ( array_key_exists( 'archived', $in ) ) {
+			$row['archived_at'] = ! empty( $in['archived'] ) ? AJCore_Finance_Store::now() : null;
+		}
+		if ( isset( $row['name'] ) && '' === $row['name'] ) {
+			return new WP_Error( 'fin_param', 'Name is required.', array( 'status' => 400 ) );
+		}
+		if ( $id ) {
+			if ( ! $row || ! $db->get_var( $db->prepare( "SELECT id FROM `{$et}` WHERE id = %d", $id ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
+				return new WP_Error( 'fin_param', 'Nothing to change or not found.', array( 'status' => 400 ) );
+			}
+			$db->update( $et, $row, array( 'id' => $id ) );
+		} else {
+			if ( empty( $row['name'] ) ) {
+				return new WP_Error( 'fin_param', 'Name is required.', array( 'status' => 400 ) );
+			}
+			$db->insert( $et, $row + array( 'created_at' => AJCore_Finance_Store::now() ) );
+			$id = (int) $db->insert_id;
+		}
+		AJCore_Finance_Store::log_change( 0, 'entity_save', array( 'entity_id' => $id ) + $row, 'ok', null );
+		return rest_ensure_response( array( 'entities' => AJCore_Finance_Store::entities( true ) ) );
+	}
+
+	/**
+	 * Remove an account and delete its transactions here (not at the bank). The account row stays as a marker
+	 * (excluded_at) so the next sync does not import it again; Restore clears it and re-reads history.
+	 */
+	public static function account_purge( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db  = AJCore_Finance_Store::db();
+		$at  = AJCore_Finance_Store::t( 'accounts' );
+		$id  = (int) $req['id'];
+		$acc = $db->get_row( $db->prepare( "SELECT * FROM `{$at}` WHERE id = %d", $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		if ( ! $acc ) {
+			return new WP_Error( 'fin_param', 'Account not found.', array( 'status' => 404 ) );
+		}
+		if ( empty( self::body( $req )['confirm'] ) ) {
+			return new WP_Error( 'fin_param', 'Send confirm: true to delete this account\'s transactions.', array( 'status' => 400 ) );
+		}
+		$n = (int) $db->query( $db->prepare( 'DELETE FROM `' . AJCore_Finance_Store::t( 'transactions' ) . '` WHERE account_id = %d', $id ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$db->update( $at, array( 'excluded_at' => AJCore_Finance_Store::now(), 'hidden' => 1, 'balance_current' => null, 'balance_available' => null, 'balance_limit' => null ), array( 'id' => $id ) );
+		AJCore_Finance_Store::log_change( (int) $acc['item_id'], 'account_purge', array( 'account_id' => $id, 'name' => $acc['name'], 'mask' => $acc['mask'] ), 'ok', array( 'deleted' => $n ) );
+		return rest_ensure_response( array( 'deleted' => $n, 'message' => sprintf( 'Removed %1$s and deleted %2$d transaction(s). It will not be imported again.', $acc['nickname'] ? $acc['nickname'] : $acc['name'], $n ) ) );
+	}
+
+	public static function account_restore( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db  = AJCore_Finance_Store::db();
+		$at  = AJCore_Finance_Store::t( 'accounts' );
+		$id  = (int) $req['id'];
+		$acc = $db->get_row( $db->prepare( "SELECT * FROM `{$at}` WHERE id = %d", $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		if ( ! $acc || ! $acc['excluded_at'] ) {
+			return new WP_Error( 'fin_param', 'Not a removed account.', array( 'status' => 400 ) );
+		}
+		$db->update( $at, array( 'excluded_at' => null, 'hidden' => 0 ), array( 'id' => $id ) );
+		// Re-read the item's history from the start (upserts are idempotent), so the account's transactions come back.
+		$db->update( AJCore_Finance_Store::t( 'items' ), array( 'cursor_value' => '', 'history_complete' => 0 ), array( 'id' => (int) $acc['item_id'] ) );
+		AJCore_Finance_Store::log_change( (int) $acc['item_id'], 'account_restore', array( 'account_id' => $id ), 'ok', null );
+		AJCore_Finance_Sync::schedule_soon( (int) $acc['item_id'], 5 );
+		return rest_ensure_response( array( 'message' => 'Restored. Its history is being re-read; this can take a few sync runs.' ) );
+	}
+
 	// ── transactions ────────────────────────────────────────────────────────────
+
+	/** Effective kind: staff's choice, else expense for money out and income for money in. */
+	const KIND_SQL = "IF(t.kind <> '', t.kind, IF(t.amount < 0, 'expense', 'income'))";
+
+	/**
+	 * Staff edits (category, memo, kind) on one or many transactions. Stored here only; the bank never sees them.
+	 * Body: ids[], and any of category, memo, kind ('' = automatic).
+	 */
+	public static function transactions_update( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$in  = self::body( $req );
+		$ids = array_values( array_filter( array_map( 'intval', (array) ( $in['ids'] ?? array() ) ) ) );
+		if ( ! $ids || count( $ids ) > 5000 ) {
+			return new WP_Error( 'fin_param', 'Pick 1 to 5000 transactions.', array( 'status' => 400 ) );
+		}
+		$upd = array();
+		if ( array_key_exists( 'category', $in ) ) {
+			$upd['category'] = substr( sanitize_text_field( (string) $in['category'] ), 0, 128 );
+		}
+		if ( array_key_exists( 'memo', $in ) ) {
+			$upd['memo'] = sanitize_textarea_field( (string) $in['memo'] );
+		}
+		if ( array_key_exists( 'kind', $in ) ) {
+			$k = (string) $in['kind'];
+			if ( '' !== $k && ! in_array( $k, AJCore_Finance_Store::KINDS, true ) ) {
+				return new WP_Error( 'fin_param', 'Unknown type.', array( 'status' => 400 ) );
+			}
+			$upd['kind'] = $k;
+		}
+		if ( ! $upd ) {
+			return new WP_Error( 'fin_param', 'Nothing to change.', array( 'status' => 400 ) );
+		}
+		$db  = AJCore_Finance_Store::db();
+		$tt  = AJCore_Finance_Store::t( 'transactions' );
+		$set = array();
+		foreach ( $upd as $k => $v ) {
+			$set[] = $db->prepare( "`{$k}` = %s", $v ); // phpcs:ignore WordPress.DB.PreparedSQL
+		}
+		$set[] = $db->prepare( 'edited_at = %s, edited_by = %s', AJCore_Finance_Store::now(), AJCore_Finance_Store::user_login() );
+		$n     = (int) $db->query( "UPDATE `{$tt}` SET " . implode( ', ', $set ) . ' WHERE id IN (' . implode( ',', $ids ) . ')' ); // phpcs:ignore WordPress.DB.PreparedSQL
+		AJCore_Finance_Store::log_change( 0, 'transactions_update', array( 'ids' => count( $ids ) > 50 ? count( $ids ) . ' ids' : $ids ) + $upd, 'ok', array( 'updated' => $n ) );
+		return rest_ensure_response( array( 'updated' => $n ) );
+	}
 
 	public static function transactions( WP_REST_Request $req ) {
 		AJCore_Finance_Store::ensure_schema();
@@ -244,9 +385,14 @@ class AJCore_Finance_API {
 		$tt    = AJCore_Finance_Store::t( 'transactions' );
 		$at    = AJCore_Finance_Store::t( 'accounts' );
 		$it    = AJCore_Finance_Store::t( 'items' );
+		$kind  = self::KIND_SQL;
 		$where = array( ! empty( $req->get_param( 'removed' ) ) ? 't.removed_at IS NOT NULL' : 't.removed_at IS NULL' );
 		if ( empty( $req->get_param( 'pending' ) ) ) {
 			$where[] = 't.pending = 0'; // posted only unless pending=1
+		}
+		$ent = $req->get_param( 'entity_id' );
+		if ( null !== $ent && '' !== (string) $ent ) {
+			$where[] = $db->prepare( 't.account_id IN (SELECT id FROM `' . $at . '` WHERE entity_id = %d)', (int) $ent ); // phpcs:ignore WordPress.DB.PreparedSQL
 		}
 		$acct  = $req->get_param( 'account_id' );
 		if ( $acct ) {
@@ -254,6 +400,9 @@ class AJCore_Finance_API {
 			if ( $ids ) {
 				$where[] = 't.account_id IN (' . implode( ',', $ids ) . ')';
 			}
+		} else {
+			// All accounts = the ones staff haven't hidden or removed.
+			$where[] = 't.account_id NOT IN (SELECT id FROM `' . $at . '` WHERE hidden = 1 OR excluded_at IS NOT NULL)';
 		}
 		$from = sanitize_text_field( (string) $req->get_param( 'from' ) );
 		$to   = sanitize_text_field( (string) $req->get_param( 'to' ) );
@@ -266,13 +415,26 @@ class AJCore_Finance_API {
 		$q = trim( (string) $req->get_param( 'q' ) );
 		if ( '' !== $q ) {
 			$like    = '%' . $db->esc_like( $q ) . '%';
-			$where[] = $db->prepare( '( t.name LIKE %s OR t.merchant LIKE %s OR t.category_detailed LIKE %s OR CAST(t.amount AS CHAR) LIKE %s )', $like, $like, $like, $like );
+			$where[] = $db->prepare( '( t.name LIKE %s OR t.merchant LIKE %s OR t.category_detailed LIKE %s OR t.category LIKE %s OR t.memo LIKE %s OR CAST(t.amount AS CHAR) LIKE %s )', $like, $like, $like, $like, $like, $like );
+		}
+		// Dashboard figures use the range/account/search only; the list filters below narrow the rows.
+		$base  = implode( ' AND ', $where );
+		$kinds = array_values( array_intersect( AJCore_Finance_Store::KINDS, array_filter( explode( ',', (string) $req->get_param( 'kinds' ) ) ) ) );
+		if ( $kinds ) {
+			$where[] = "{$kind} IN ('" . implode( "','", $kinds ) . "')";
+		}
+		if ( ! empty( $req->get_param( 'uncategorized' ) ) ) {
+			$where[] = "t.category = ''";
+		}
+		$cat = (string) $req->get_param( 'category' );
+		if ( '' !== $cat ) {
+			$where[] = $db->prepare( 't.category = %s', sanitize_text_field( $cat ) );
 		}
 		$limit  = max( 1, min( 5000, (int) ( $req->get_param( 'limit' ) ? $req->get_param( 'limit' ) : 2000 ) ) );
 		$offset = max( 0, (int) $req->get_param( 'offset' ) );
 		$w      = implode( ' AND ', $where );
 		$total  = (int) $db->get_var( "SELECT COUNT(*) FROM `{$tt}` t WHERE {$w}" ); // phpcs:ignore WordPress.DB.PreparedSQL
-		$rows   = (array) $db->get_results( "SELECT t.id, t.account_id, t.item_id, t.source, t.posted_date, t.authorized_date, t.amount, t.currency, t.name, t.merchant, t.category_primary, t.category_detailed, t.payment_channel, t.pending, t.removed_at, t.removed_reason, a.name AS account_name, a.nickname AS account_nickname, a.mask AS account_mask, a.type AS account_type, i.institution_name FROM `{$tt}` t LEFT JOIN `{$at}` a ON a.id = t.account_id LEFT JOIN `{$it}` i ON i.id = t.item_id WHERE {$w} ORDER BY t.posted_date DESC, t.id DESC LIMIT {$limit} OFFSET {$offset}", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$rows   = (array) $db->get_results( "SELECT t.id, t.account_id, t.item_id, t.source, t.posted_date, t.authorized_date, t.amount, t.currency, t.name, t.merchant, t.category_primary, t.category_detailed, t.payment_channel, t.pending, t.category, t.memo, t.kind, {$kind} AS eff_kind, t.edited_at, t.edited_by, t.removed_at, t.removed_reason, a.name AS account_name, a.nickname AS account_nickname, a.mask AS account_mask, a.type AS account_type, a.entity_id, i.institution_name FROM `{$tt}` t LEFT JOIN `{$at}` a ON a.id = t.account_id LEFT JOIN `{$it}` i ON i.id = t.item_id WHERE {$w} ORDER BY t.posted_date DESC, t.id DESC LIMIT {$limit} OFFSET {$offset}", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
 		foreach ( $rows as &$r ) {
 			$r['id']         = (int) $r['id'];
 			$r['account_id'] = (int) $r['account_id'];
@@ -281,12 +443,37 @@ class AJCore_Finance_API {
 		}
 		unset( $r );
 		$sum = $db->get_row( "SELECT SUM(CASE WHEN t.amount > 0 THEN t.amount ELSE 0 END) AS money_in, SUM(CASE WHEN t.amount < 0 THEN -t.amount ELSE 0 END) AS money_out FROM `{$tt}` t WHERE {$w}", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+
+		// Dashboard: by kind, uncategorized expenses, top expense categories and expenses by month (range/account/search only).
+		$by_kind = array();
+		foreach ( (array) $db->get_results( "SELECT {$kind} AS k, COUNT(*) AS n, SUM(ABS(t.amount)) AS total FROM `{$tt}` t WHERE {$base} GROUP BY k", ARRAY_A ) as $k ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$by_kind[ $k['k'] ] = array( 'count' => (int) $k['n'], 'total' => round( (float) $k['total'], 2 ) );
+		}
+		$uncat = $db->get_row( "SELECT COUNT(*) AS n, SUM(ABS(t.amount)) AS total FROM `{$tt}` t WHERE {$base} AND {$kind} = 'expense' AND t.category = ''", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$cats  = (array) $db->get_results( "SELECT t.category AS category, COUNT(*) AS n, SUM(ABS(t.amount)) AS total FROM `{$tt}` t WHERE {$base} AND {$kind} = 'expense' GROUP BY t.category ORDER BY total DESC LIMIT 8", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$month = (array) $db->get_results( "SELECT DATE_FORMAT(t.posted_date, '%Y-%m') AS month, SUM(CASE WHEN {$kind} = 'expense' THEN ABS(t.amount) ELSE 0 END) AS expense, SUM(CASE WHEN {$kind} = 'income' THEN ABS(t.amount) ELSE 0 END) AS income FROM `{$tt}` t WHERE {$base} GROUP BY month ORDER BY month DESC LIMIT 24", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$ents  = (array) $db->get_results( "SELECT a.entity_id AS entity_id, SUM(CASE WHEN {$kind} = 'expense' THEN ABS(t.amount) ELSE 0 END) AS expense, SUM(CASE WHEN {$kind} = 'income' THEN ABS(t.amount) ELSE 0 END) AS income, COUNT(*) AS n FROM `{$tt}` t JOIN `{$at}` a ON a.id = t.account_id WHERE {$base} GROUP BY a.entity_id ORDER BY expense DESC", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$used  = (array) $db->get_col( "SELECT DISTINCT category FROM `{$tt}` WHERE category <> '' ORDER BY category" ); // phpcs:ignore WordPress.DB.PreparedSQL
 		return rest_ensure_response(
 			array(
 				'transactions' => $rows,
 				'total'        => $total,
 				'money_in'     => round( (float) ( $sum['money_in'] ?? 0 ), 2 ),
 				'money_out'    => round( (float) ( $sum['money_out'] ?? 0 ), 2 ),
+				'dashboard'    => array(
+					'by_kind'       => (object) $by_kind,
+					'uncategorized' => array( 'count' => (int) ( $uncat['n'] ?? 0 ), 'total' => round( (float) ( $uncat['total'] ?? 0 ), 2 ) ),
+					'categories'    => array_map( static function ( $c ) {
+						return array( 'category' => $c['category'], 'count' => (int) $c['n'], 'total' => round( (float) $c['total'], 2 ) );
+					}, $cats ),
+					'entities'      => array_map( static function ( $e ) {
+						return array( 'entity_id' => (int) $e['entity_id'], 'expense' => round( (float) $e['expense'], 2 ), 'income' => round( (float) $e['income'], 2 ), 'count' => (int) $e['n'] );
+					}, $ents ),
+					'months'        => array_reverse( array_map( static function ( $m ) {
+						return array( 'month' => $m['month'], 'expense' => round( (float) $m['expense'], 2 ), 'income' => round( (float) $m['income'], 2 ) );
+					}, $month ) ),
+				),
+				'categories'   => array_values( array_unique( array_merge( AJCore_Finance_Store::DEFAULT_CATEGORIES, $used ) ) ),
 			)
 		);
 	}

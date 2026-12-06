@@ -190,10 +190,11 @@ class AJCore_Finance_SimpleFIN {
 		$seen = 0;
 		$now  = AJCore_Finance_Store::now();
 		$tt   = AJCore_Finance_Store::t( 'transactions' );
+		$excluded = AJCore_Finance_Store::excluded_accounts();
 		foreach ( (array) ( $body['accounts'] ?? array() ) as $a ) {
 			$acc_id = self::upsert_account( $item, $a, $conns, $recent );
-			if ( ! $acc_id ) {
-				continue;
+			if ( ! $acc_id || in_array( $acc_id, $excluded, true ) ) {
+				continue; // removed by staff: not imported again
 			}
 			$pending_seen = array();
 			foreach ( (array) ( $a['transactions'] ?? array() ) as $t ) {

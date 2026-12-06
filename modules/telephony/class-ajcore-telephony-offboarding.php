@@ -46,9 +46,9 @@ class AJCore_Telephony_Offboarding {
 			if ( empty( $c['customer_id'] ) ) {
 				continue;
 			}
-			$asg = self::customer_assignments( (string) $c['customer_id'] );
+			$asg = array_values( array_filter( self::customer_assignments( (string) $c['customer_id'] ), array( __CLASS__, 'has_service' ) ) );
 			if ( ! $asg ) {
-				continue;
+				continue; // no phone number, license or device: nothing to offboard
 			}
 			$c['services'] = array_map( static function ( $a ) {
 				return array( 'resource_id' => $a['resource_id'], 'kind' => $a['kind'], 'name' => $a['name'], 'number' => $a['number'], 'extension' => $a['extension'] );
@@ -63,13 +63,29 @@ class AJCore_Telephony_Offboarding {
 	public static function customer_assignments( $customer_id ) {
 		$db    = self::db();
 		$today = AJCore_Telephony_Store::today();
-		$rows  = (array) $db->get_results( $db->prepare( 'SELECT a.*, r.kind, r.name, r.number, r.extension, r.external_id, r.status AS resource_status, r.removed_at FROM `' . self::t( 'assignments' ) . '` a JOIN `' . self::t( 'resources' ) . "` r ON r.id = a.resource_id WHERE a.customer_id = %s AND a.assignee_type = 'customer' AND a.start_date <= %s AND ( a.end_date IS NULL OR a.end_date >= %s ) ORDER BY r.kind, r.name", $customer_id, $today, $today ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$rows  = (array) $db->get_results( $db->prepare( 'SELECT a.*, r.kind, r.name, r.number, r.extension, r.external_id, r.status AS resource_status, r.removed_at, r.data AS resource_data FROM `' . self::t( 'assignments' ) . '` a JOIN `' . self::t( 'resources' ) . "` r ON r.id = a.resource_id WHERE a.customer_id = %s AND a.assignee_type = 'customer' AND a.start_date <= %s AND ( a.end_date IS NULL OR a.end_date >= %s ) ORDER BY r.kind, r.name", $customer_id, $today, $today ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
 		return array_map( static function ( $r ) {
 			$r['id']          = (int) $r['id'];
 			$r['resource_id'] = (int) $r['resource_id'];
 			$r['scope']       = AJCore_Telephony_Store::unjson( $r['scope'] );
+			$r['resource_data'] = AJCore_Telephony_Store::unjson( $r['resource_data'] );
 			return $r;
 		}, $rows );
+	}
+
+	/**
+	 * Whether a designated resource still carries phone service worth offboarding: a number, a device, routing, or a
+	 * user / common area that has a number or a calling plan. Removed-in-Zoom resources and bare users don't count.
+	 */
+	public static function has_service( array $a ) {
+		if ( ! empty( $a['removed_at'] ) ) {
+			return false;
+		}
+		if ( in_array( $a['kind'], array( 'user', 'common_area' ), true ) ) {
+			$d = is_array( $a['resource_data'] ?? null ) ? $a['resource_data'] : array();
+			return ! empty( $d['phone_numbers'] ) || ! empty( $d['calling_plans'] ) || '' !== (string) $a['number'];
+		}
+		return true;
 	}
 
 	private static function scope_key( array $scope ) {
@@ -106,7 +122,7 @@ class AJCore_Telephony_Offboarding {
 		}
 		$asg = array_values( array_filter( self::customer_assignments( $cid ), static function ( $a ) use ( $scope ) {
 			$k = self::scope_key( $scope );
-			return '' === $k || '' === self::scope_key( $a['scope'] ) || self::scope_key( $a['scope'] ) === $k;
+			return self::has_service( $a ) && ( '' === $k || '' === self::scope_key( $a['scope'] ) || self::scope_key( $a['scope'] ) === $k );
 		} ) );
 		if ( ! $asg ) {
 			return new WP_Error( 'tel_case_empty', 'This customer has no active telephone services to offboard.', array( 'status' => 400 ) );

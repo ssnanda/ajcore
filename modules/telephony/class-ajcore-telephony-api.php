@@ -580,7 +580,16 @@ class AJCore_Telephony_API {
 		return rest_ensure_response( array( 'assignment' => AJCore_Telephony_Store::assignment_out( $db->get_row( $db->prepare( "SELECT * FROM `{$at}` WHERE id = %d", $id ), ARRAY_A ) ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL
 	}
 
+	/** customer_id → that customer's scopes (suite leases from RA); customer_ids=a,b,c → by_customer map (Users tab lease check). */
 	public static function scopes( WP_REST_Request $req ) {
+		$ids = array_filter( array_map( 'sanitize_text_field', explode( ',', (string) $req->get_param( 'customer_ids' ) ) ) );
+		if ( $ids ) {
+			$out = array();
+			foreach ( array_slice( array_unique( $ids ), 0, 500 ) as $cid ) {
+				$out[ $cid ] = array_values( (array) apply_filters( 'ajcore_telephony_assignment_scopes', array(), $cid ) );
+			}
+			return rest_ensure_response( array( 'by_customer' => (object) $out ) );
+		}
 		$cid = sanitize_text_field( (string) $req->get_param( 'customer_id' ) );
 		return rest_ensure_response( array( 'scopes' => array_values( (array) apply_filters( 'ajcore_telephony_assignment_scopes', array(), $cid ) ) ) );
 	}

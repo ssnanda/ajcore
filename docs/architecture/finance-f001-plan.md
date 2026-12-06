@@ -66,3 +66,19 @@ Later (from finance-banking.md, picked up as the 2026 taxes need them)
 - Reconnect uses update mode with `update.account_selection_enabled`, so accounts can be added or dropped on an existing item.
 - Per-account checkboxes in Link depend on the Plaid Dashboard setting Customization → Link → Account Select = "Enabled for multiple accounts". Production consent text may show the Dashboard company/application profile name rather than `client_name`.
 - Save and Test are separate: Test checks the saved keys only.
+
+### Transaction review (2026-12-06, schema 3) — built, untested
+
+- [x] 20. Remove & purge an account (`accounts.excluded_at`; transactions deleted; sync skips it; Restore re-reads history)
+- [x] 21. Our own category / memo / kind on transactions (`/transactions/update`, bulk); carried from pending to posted (Plaid)
+- [x] 22. Finance page: dashboard tiles, top expense categories, by-month bars; expenses only by default; debits red, credits blue
+- [x] 23. Transaction side panel with Save & next, "apply to similar", bulk category / type, CSV export
+- [ ] 24. Rules: auto-categorize by merchant / description (phase 4)
+- [ ] 25. Receipts / attachments on a transaction; split one transaction across categories
+- Two-way sync is not possible: Plaid and SimpleFIN are read-only; bank-side memos are not exposed either.
+
+### Entities (2026-12-06, schema 4) — built, untested
+
+- [x] 26. Entities (businesses) entered in Settings → Finance, stored in `aj_fin_entities` (shared portal DB; names are data, never code). EIN last 4 only.
+- [x] 27. `accounts.entity_id`; Finance page entity filter, "By entity" totals, entity column.
+- [ ] 28. Expense report per entity and period (category totals, Schedule E layout, CSV/PDF).
