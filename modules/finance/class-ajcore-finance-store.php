@@ -1,0 +1,330 @@
+<?php
+/**
+ * Finance: storage, settings and shared helpers.
+ *
+ * Tables live in the shared portal DB (ajcore_get_portal_db(); local $wpdb when sharing is off), as Telephony does. Plaid
+ * credentials and each item's access token are encrypted with this site's key, so only the site that linked an
+ * institution (the item's owner_site) can talk to Plaid; other sites only read rows.
+ *
+ * Our transaction rows never depend on Plaid staying connected: a removed item or a transaction Plaid drops is flagged
+ * (removed_at), never deleted. Plan: docs/architecture/finance-f001-plan.md.
+ */
+
+if ( ! defined( 'WPINC' ) ) {
+	die;
+}
+
+class AJCore_Finance_Store {
+
+	const OPTION        = 'ajcore_finance';
+	const SCHEMA_OPTION = 'ajcore_finance_schema';
+	const SCHEMA        = 1;
+
+	public static function db() {
+		if ( function_exists( 'ajcore_get_portal_db' ) ) {
+			return ajcore_get_portal_db();
+		}
+		global $wpdb;
+		return $wpdb;
+	}
+
+	public static function t( $name ) {
+		return self::db()->prefix . 'aj_fin_' . $name;
+	}
+
+	public static function now() {
+		return gmdate( 'Y-m-d H:i:s' );
+	}
+
+	public static function site() {
+		return untrailingslashit( preg_replace( '#^https?://#', '', home_url() ) );
+	}
+
+	public static function json( $v ) {
+		return wp_json_encode( $v );
+	}
+
+	public static function unjson( $v ) {
+		$d = json_decode( (string) $v, true );
+		return is_array( $d ) ? $d : array();
+	}
+
+	public static function encrypt( $v ) {
+		return function_exists( 'ajcore_encrypt_setting_value' ) ? ajcore_encrypt_setting_value( (string) $v ) : (string) $v;
+	}
+
+	public static function decrypt( $v ) {
+		return function_exists( 'ajcore_decrypt_setting_value' ) ? (string) ajcore_decrypt_setting_value( (string) $v ) : (string) $v;
+	}
+
+	public static function user_login() {
+		$u = wp_get_current_user();
+		return $u && $u->exists() ? (string) $u->user_login : 'system';
+	}
+
+	// ── settings (site-local option) ─────────────────────────────────────────────
+
+	public static function defaults() {
+		return array(
+			'enabled'          => false,
+			'plaid_env'        => 'sandbox', // sandbox | production
+			'plaid_client_id'  => '',
+			'plaid_secret'     => '',        // encrypted
+			'redirect_uri'     => '',        // optional; only for OAuth banks that need a full-page redirect (must be listed in the Plaid dashboard)
+			'sync_enabled'     => true,
+			'days_requested'   => 730,
+			'webhook_key'      => '',        // random; part of the webhook URL so stray posts are ignored
+		);
+	}
+
+	public static function settings() {
+		$s = get_option( self::OPTION, array() );
+		$s = wp_parse_args( is_array( $s ) ? $s : array(), self::defaults() );
+		if ( '' !== $s['plaid_secret'] ) {
+			$s['plaid_secret'] = self::decrypt( $s['plaid_secret'] );
+		}
+		return $s;
+	}
+
+	/** Settings for the API: never the secret or the webhook key. */
+	public static function public_settings() {
+		$s                      = self::settings();
+		$s['plaid_secret_set']  = '' !== $s['plaid_secret'];
+		$s['plaid_secret_hint'] = $s['plaid_secret_set'] ? substr( $s['plaid_secret'], 0, 5 ) . '…' : '';
+		unset( $s['plaid_secret'], $s['webhook_key'] );
+		return $s;
+	}
+
+	public static function save_settings( array $in ) {
+		$cur = get_option( self::OPTION, array() );
+		$cur = wp_parse_args( is_array( $cur ) ? $cur : array(), self::defaults() );
+		if ( array_key_exists( 'plaid_client_id', $in ) ) {
+			$cur['plaid_client_id'] = sanitize_text_field( (string) $in['plaid_client_id'] );
+		}
+		if ( array_key_exists( 'plaid_env', $in ) ) {
+			$cur['plaid_env'] = 'production' === $in['plaid_env'] ? 'production' : 'sandbox';
+		}
+		if ( array_key_exists( 'redirect_uri', $in ) ) {
+			$cur['redirect_uri'] = esc_url_raw( trim( (string) $in['redirect_uri'] ) );
+		}
+		if ( array_key_exists( 'days_requested', $in ) ) {
+			$cur['days_requested'] = max( 1, min( 730, (int) $in['days_requested'] ) );
+		}
+		foreach ( array( 'enabled', 'sync_enabled' ) as $k ) {
+			if ( array_key_exists( $k, $in ) ) {
+				$cur[ $k ] = ! empty( $in[ $k ] ) && 'false' !== $in[ $k ];
+			}
+		}
+		if ( isset( $in['plaid_secret'] ) && '' !== trim( (string) $in['plaid_secret'] ) ) {
+			$cur['plaid_secret'] = self::encrypt( trim( (string) $in['plaid_secret'] ) );
+		}
+		if ( '' === $cur['webhook_key'] ) {
+			$cur['webhook_key'] = wp_generate_password( 32, false, false );
+		}
+		update_option( self::OPTION, $cur, false );
+		return self::public_settings();
+	}
+
+	public static function enabled() {
+		return ! empty( self::settings()['enabled'] );
+	}
+
+	/** Public URL Plaid posts webhooks to (a nudge to sync; see AJCore_Finance_Sync::webhook). Empty until settings are saved once. */
+	public static function webhook_url() {
+		$key = (string) ( get_option( self::OPTION, array() )['webhook_key'] ?? '' );
+		return '' === $key ? '' : add_query_arg( 'k', $key, rest_url( AJCore_Extensions::rest_namespace() . '/finance/plaid-webhook' ) );
+	}
+
+	public static function webhook_key() {
+		return (string) ( get_option( self::OPTION, array() )['webhook_key'] ?? '' );
+	}
+
+	/**
+	 * Setup steps shown in AJOps. dashboard.plaid.com is the stable entry; Keys sits under Developers → Keys
+	 * (dashboard.plaid.com/developers/keys). Each step: text, links[] (label, url).
+	 */
+	public static function setup_steps() {
+		return array(
+			array( 'text' => 'Sign in to the Plaid Dashboard (create the free developer account if needed).', 'links' => array( array( 'label' => 'Plaid Dashboard', 'url' => 'https://dashboard.plaid.com/' ) ) ),
+			array( 'text' => 'Developers → Keys: copy the client_id and the secret for the environment you use (Sandbox for test banks, Production for real ones) into the fields here.', 'links' => array( array( 'label' => 'Plaid Keys', 'url' => 'https://dashboard.plaid.com/developers/keys' ) ) ),
+			array( 'text' => 'Pick the same environment here, enable Finance and Save. Sandbox test login: user_good / pass_good.', 'links' => array( array( 'label' => 'Plaid Sandbox test credentials', 'url' => 'https://plaid.com/docs/sandbox/test-credentials/' ) ) ),
+			array( 'text' => 'Real banks need Production access for the Transactions product. Check its status on the Dashboard home page.', 'links' => array( array( 'label' => 'Plaid Transactions docs', 'url' => 'https://plaid.com/docs/transactions/' ) ) ),
+			array( 'text' => 'Finance → Accounts → Link account. Link one bank or card at a time; Plaid asks for 730 days of history when it is linked (it cannot be raised later without re-linking).', 'links' => array() ),
+		);
+	}
+
+	// ── schema ───────────────────────────────────────────────────────────────────
+
+	public static function ensure_schema() {
+		static $done = false;
+		if ( $done ) {
+			return true;
+		}
+		$db = self::db();
+		if ( (int) get_option( self::SCHEMA_OPTION, 0 ) >= self::SCHEMA && $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', self::t( 'changes' ) ) ) ) {
+			return $done = true;
+		}
+		$c   = $db->get_charset_collate();
+		$sql = array(
+			// One linked institution login (a Plaid "item").
+			'items'        => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				provider VARCHAR(32) NOT NULL DEFAULT 'plaid',
+				external_id VARCHAR(191) NOT NULL,
+				env VARCHAR(16) NOT NULL DEFAULT '',
+				institution_id VARCHAR(64) NOT NULL DEFAULT '',
+				institution_name VARCHAR(191) NOT NULL DEFAULT '',
+				owner_site VARCHAR(191) NOT NULL DEFAULT '',
+				access_token TEXT NULL,
+				cursor_value LONGTEXT NULL,
+				status VARCHAR(32) NOT NULL DEFAULT 'ok',
+				error_code VARCHAR(64) NOT NULL DEFAULT '',
+				error_message TEXT NULL,
+				consent_expires DATETIME NULL,
+				days_requested INT NOT NULL DEFAULT 0,
+				history_complete TINYINT(1) NOT NULL DEFAULT 0,
+				last_sync_at DATETIME NULL,
+				last_success_at DATETIME NULL,
+				lock_until DATETIME NULL,
+				created_by VARCHAR(191) NOT NULL DEFAULT '',
+				created_at DATETIME NOT NULL,
+				removed_at DATETIME NULL,
+				PRIMARY KEY (id),
+				UNIQUE KEY provider_ext (provider, external_id)",
+			'accounts'     => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				item_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+				provider VARCHAR(32) NOT NULL DEFAULT 'plaid',
+				external_id VARCHAR(191) NOT NULL,
+				name VARCHAR(191) NOT NULL DEFAULT '',
+				official_name VARCHAR(191) NOT NULL DEFAULT '',
+				nickname VARCHAR(191) NOT NULL DEFAULT '',
+				mask VARCHAR(16) NOT NULL DEFAULT '',
+				type VARCHAR(32) NOT NULL DEFAULT '',
+				subtype VARCHAR(64) NOT NULL DEFAULT '',
+				currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+				balance_current DECIMAL(14,2) NULL,
+				balance_available DECIMAL(14,2) NULL,
+				balance_limit DECIMAL(14,2) NULL,
+				balance_at DATETIME NULL,
+				hidden TINYINT(1) NOT NULL DEFAULT 0,
+				data LONGTEXT NULL,
+				first_seen DATETIME NOT NULL,
+				last_seen DATETIME NOT NULL,
+				closed_at DATETIME NULL,
+				PRIMARY KEY (id),
+				UNIQUE KEY provider_ext (provider, external_id),
+				KEY item (item_id)",
+			// amount: signed, money in positive (Plaid sends money out as positive; provider_amount keeps that as sent).
+			'transactions' => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				account_id BIGINT UNSIGNED NOT NULL,
+				item_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+				source VARCHAR(16) NOT NULL DEFAULT 'plaid',
+				external_id VARCHAR(191) NOT NULL,
+				pending_external_id VARCHAR(191) NOT NULL DEFAULT '',
+				posted_date DATE NOT NULL,
+				authorized_date DATE NULL,
+				amount DECIMAL(14,2) NOT NULL,
+				provider_amount DECIMAL(14,2) NULL,
+				currency VARCHAR(8) NOT NULL DEFAULT 'USD',
+				name VARCHAR(255) NOT NULL DEFAULT '',
+				merchant VARCHAR(191) NOT NULL DEFAULT '',
+				category_primary VARCHAR(64) NOT NULL DEFAULT '',
+				category_detailed VARCHAR(128) NOT NULL DEFAULT '',
+				payment_channel VARCHAR(32) NOT NULL DEFAULT '',
+				pending TINYINT(1) NOT NULL DEFAULT 0,
+				data LONGTEXT NULL,
+				hash CHAR(40) NOT NULL DEFAULT '',
+				first_seen DATETIME NOT NULL,
+				updated_at DATETIME NOT NULL,
+				removed_at DATETIME NULL,
+				removed_reason VARCHAR(32) NOT NULL DEFAULT '',
+				PRIMARY KEY (id),
+				UNIQUE KEY source_ext (source, external_id),
+				KEY account_date (account_id, posted_date),
+				KEY posted_date (posted_date),
+				KEY merchant (merchant),
+				KEY pending_ext (pending_external_id)",
+			'sync_runs'    => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				item_id BIGINT UNSIGNED NOT NULL,
+				site VARCHAR(191) NOT NULL DEFAULT '',
+				trigger_type VARCHAR(16) NOT NULL DEFAULT 'cron',
+				started_at DATETIME NOT NULL,
+				finished_at DATETIME NULL,
+				status VARCHAR(16) NOT NULL DEFAULT 'running',
+				counts LONGTEXT NULL,
+				errors LONGTEXT NULL,
+				PRIMARY KEY (id),
+				KEY item (item_id)",
+			'changes'      => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				item_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+				action VARCHAR(64) NOT NULL,
+				request LONGTEXT NULL,
+				result VARCHAR(16) NOT NULL DEFAULT 'ok',
+				response LONGTEXT NULL,
+				user_login VARCHAR(191) NOT NULL DEFAULT '',
+				site VARCHAR(191) NOT NULL DEFAULT '',
+				created_at DATETIME NOT NULL,
+				PRIMARY KEY (id),
+				KEY item (item_id)",
+		);
+		foreach ( $sql as $name => $cols ) {
+			$db->query( 'CREATE TABLE IF NOT EXISTS `' . self::t( $name ) . "` ( {$cols} ) {$c}" ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		}
+		update_option( self::SCHEMA_OPTION, self::SCHEMA, false );
+		return $done = true;
+	}
+
+	// ── rows ─────────────────────────────────────────────────────────────────────
+
+	public static function item( $id ) {
+		$db = self::db();
+		return $db->get_row( $db->prepare( 'SELECT * FROM `' . self::t( 'items' ) . '` WHERE id = %d', $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+	}
+
+	public static function item_by_ext( $provider, $external_id ) {
+		$db = self::db();
+		return $db->get_row( $db->prepare( 'SELECT * FROM `' . self::t( 'items' ) . '` WHERE provider = %s AND external_id = %s', $provider, $external_id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+	}
+
+	public static function is_owner( $item ) {
+		return $item && ( '' === (string) $item['owner_site'] || self::site() === (string) $item['owner_site'] );
+	}
+
+	/** Item for the API: no token or cursor. */
+	public static function item_out( $i ) {
+		if ( ! $i ) {
+			return null;
+		}
+		$i['id']               = (int) $i['id'];
+		$i['history_complete'] = (bool) $i['history_complete'];
+		$i['is_owner']         = self::is_owner( $i );
+		unset( $i['access_token'], $i['cursor_value'], $i['lock_until'] );
+		return $i;
+	}
+
+	public static function account_out( $a ) {
+		$a['id']      = (int) $a['id'];
+		$a['item_id'] = (int) $a['item_id'];
+		$a['hidden']  = (bool) $a['hidden'];
+		foreach ( array( 'balance_current', 'balance_available', 'balance_limit' ) as $k ) {
+			$a[ $k ] = null === $a[ $k ] ? null : (float) $a[ $k ];
+		}
+		unset( $a['data'] );
+		return $a;
+	}
+
+	public static function log_change( $item_id, $action, $request, $result, $response ) {
+		self::db()->insert(
+			self::t( 'changes' ),
+			array(
+				'item_id'    => (int) $item_id,
+				'action'     => substr( (string) $action, 0, 64 ),
+				'request'    => null === $request ? null : self::json( $request ),
+				'result'     => $result,
+				'response'   => null === $response ? null : self::json( $response ),
+				'user_login' => self::user_login(),
+				'site'       => self::site(),
+				'created_at' => self::now(),
+			)
+		);
+	}
+}
