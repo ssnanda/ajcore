@@ -66,6 +66,10 @@
  * 'ajcore_service_request_product_type' let an extension add its own statuses and per-product pipelines; AJCore ships only the generic ones.
  * Workflow actions (API 24): 'ajcore_service_request_quick_actions' (actions array, request, product type, current service status) and
  * 'ajcore_service_request_action_map' (action key => service status) let an extension offer its own next-step buttons.
+ * API 28: Telephony Management (modules/telephony, /ops/telephony/*). Extensions supply the lease side through
+ * 'ajcore_telephony_assignment_scopes' (scopes, customer_id), 'ajcore_telephony_offboarding_candidates' (list, within_days),
+ * 'ajcore_telephony_offboarding_guard' (true|WP_Error, case) and 'ajcore_telephony_resource_in_use' (false|reason, resource,
+ * assignment, case). AJCore-RA supplies suite leases.
  * Catalog: extensions add their routes to /docs via the 'ajcore_endpoint_catalog' filter.
  *
  * Moving a route out of AJCore: register it in the extension, delete the AJCore
@@ -79,7 +83,7 @@ if ( ! defined( 'WPINC' ) ) {
 }
 
 if ( ! defined( 'AJCORE_EXTENSION_API' ) ) {
-	define( 'AJCORE_EXTENSION_API', 27 );
+	define( 'AJCORE_EXTENSION_API', 28 );
 }
 
 class AJCore_Extensions {
