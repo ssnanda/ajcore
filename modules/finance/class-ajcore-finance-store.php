@@ -18,7 +18,7 @@ class AJCore_Finance_Store {
 
 	const OPTION        = 'ajcore_finance';
 	const SCHEMA_OPTION = 'ajcore_finance_schema';
-	const SCHEMA        = 5; // 2: accounts.institution (SimpleFIN). 3: our own txn category/memo/kind, accounts.excluded_at. 4: entities + accounts.entity_id. 5: category rules
+	const SCHEMA        = 6; // 2: accounts.institution (SimpleFIN). 3: our own txn category/memo/kind, accounts.excluded_at. 4: entities + accounts.entity_id. 5: category rules. 6: category list
 
 	/**
 	 * Transaction kinds staff can set. Blank = automatic: money out is an expense, money in is income.
@@ -26,7 +26,7 @@ class AJCore_Finance_Store {
 	 */
 	const KINDS = array( 'expense', 'income', 'transfer', 'ignore' );
 
-	/** Starting category list (Schedule E / small-business style); any text is accepted and used ones are offered too. */
+	/** Seed for the category list the first time it is read (then edited in Settings → Finance → Categories). */
 	const DEFAULT_CATEGORIES = array(
 		'Advertising', 'Auto & travel', 'Bank fees', 'Cleaning & maintenance', 'Commissions', 'Contractors', 'Insurance',
 		'Interest (mortgage / loan)', 'Legal & professional', 'Meals', 'Management fees', 'Office supplies', 'Payroll',
@@ -291,6 +291,13 @@ class AJCore_Finance_Store {
 				created_by VARCHAR(191) NOT NULL DEFAULT '',
 				created_at DATETIME NOT NULL,
 				PRIMARY KEY (id)",
+			// The category list (managed in Settings → Finance; seeded once from DEFAULT_CATEGORIES and categories in use).
+			'categories'   => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				name VARCHAR(128) NOT NULL,
+				grp VARCHAR(16) NOT NULL DEFAULT 'expense',
+				created_at DATETIME NOT NULL,
+				PRIMARY KEY (id),
+				UNIQUE KEY name (name)",
 			'sync_runs'    => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 				item_id BIGINT UNSIGNED NOT NULL,
 				site VARCHAR(191) NOT NULL DEFAULT '',
@@ -385,6 +392,49 @@ class AJCore_Finance_Store {
 			$e['sort'] = (int) $e['sort'];
 			return $e;
 		}, $rows );
+	}
+
+	/** The category list with how many transactions / rules use each. Seeds itself the first time. */
+	public static function categories() {
+		$db = self::db();
+		$ct = self::t( 'categories' );
+		$tt = self::t( 'transactions' );
+		if ( ! (int) $db->get_var( "SELECT COUNT(*) FROM `{$ct}`" ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$income = array( 'Rent received', 'Other income' );
+			$other  = array( 'Owner draw', 'Personal' );
+			foreach ( self::DEFAULT_CATEGORIES as $n ) {
+				self::add_category( $n, in_array( $n, $income, true ) ? 'income' : ( in_array( $n, $other, true ) ? 'other' : 'expense' ) );
+			}
+		}
+		// Anything in use but missing from the list (typed on a transaction, or older data) joins it.
+		foreach ( (array) $db->get_col( "SELECT DISTINCT t.category FROM `{$tt}` t LEFT JOIN `{$ct}` c ON c.name = t.category WHERE t.category <> '' AND c.id IS NULL" ) as $n ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			self::add_category( $n );
+		}
+		$used  = array();
+		foreach ( (array) $db->get_results( "SELECT category, COUNT(*) AS n FROM `{$tt}` WHERE category <> '' AND removed_at IS NULL GROUP BY category", ARRAY_A ) as $u ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$used[ $u['category'] ] = (int) $u['n'];
+		}
+		$rules = array();
+		foreach ( self::rules() as $r ) {
+			$rules[ $r['category'] ] = ( $rules[ $r['category'] ] ?? 0 ) + 1;
+		}
+		return array_map( static function ( $c ) use ( $used, $rules ) {
+			return array( 'id' => (int) $c['id'], 'name' => $c['name'], 'group' => $c['grp'], 'transactions' => $used[ $c['name'] ] ?? 0, 'rules' => $rules[ $c['name'] ] ?? 0 );
+		}, (array) $db->get_results( "SELECT * FROM `{$ct}` ORDER BY FIELD(grp, 'expense', 'income', 'other'), name", ARRAY_A ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+	}
+
+	public static function category_names() {
+		return wp_list_pluck( self::categories(), 'name' );
+	}
+
+	/** Adds a category if it isn't there (case-sensitive name, as stored on transactions). */
+	public static function add_category( $name, $group = 'expense' ) {
+		$name = substr( trim( sanitize_text_field( (string) $name ) ), 0, 128 );
+		if ( '' === $name ) {
+			return;
+		}
+		$db = self::db();
+		$db->query( $db->prepare( 'INSERT IGNORE INTO `' . self::t( 'categories' ) . '` (name, grp, created_at) VALUES (%s, %s, %s)', $name, in_array( $group, array( 'expense', 'income', 'other' ), true ) ? $group : 'expense', self::now() ) ); // phpcs:ignore WordPress.DB.PreparedSQL
 	}
 
 	public static function rules() {

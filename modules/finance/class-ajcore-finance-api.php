@@ -66,6 +66,7 @@ class AJCore_Finance_API {
 			array( 'POST', '/ops/finance/sync', 'Sync one institution (item_id) or all of this site.' ),
 			array( 'POST', '/ops/finance/items/{id}/remove', 'Disconnect an institution at Plaid; its accounts and transactions stay.' ),
 			array( 'POST', '/ops/finance/accounts/{id}', 'Nickname / hide an account.' ),
+			array( 'POST', '/ops/finance/categories', 'Category list: add, rename (updates transactions and rules), set group, remove (move transactions to another category or uncategorized).' ),
 			array( 'POST', '/ops/finance/rules', 'Category rule: description contains X → category / type; applied to uncategorized now and after each sync.' ),
 			array( 'POST', '/ops/finance/entities', 'Create / rename / archive an entity (business) that owns accounts.' ),
 			array( 'POST', '/ops/finance/accounts/{id}/purge', 'Remove an account and delete its transactions here (confirm: true); not imported again.' ),
@@ -96,6 +97,7 @@ class AJCore_Finance_API {
 		$r( '/accounts/(?P<id>\d+)', 'POST', 'account_update' );
 		$r( '/entities', 'POST', 'entity_save' );
 		$r( '/rules', 'POST', 'rule_save' );
+		$r( '/categories', 'POST', 'category_save' );
 		$r( '/accounts/(?P<id>\d+)/purge', 'POST', 'account_purge' );
 		$r( '/accounts/(?P<id>\d+)/restore', 'POST', 'account_restore' );
 		$r( '/transactions', 'GET', 'transactions' );
@@ -151,7 +153,8 @@ class AJCore_Finance_API {
 				'items'       => $items,
 				'entities'    => AJCore_Finance_Store::entities( true ),
 				'rules'       => AJCore_Finance_Store::rules(),
-				'categories'  => array_values( array_unique( array_merge( AJCore_Finance_Store::DEFAULT_CATEGORIES, (array) $db->get_col( 'SELECT DISTINCT category FROM `' . AJCore_Finance_Store::t( 'transactions' ) . "` WHERE category <> '' ORDER BY category" ) ) ) ), // phpcs:ignore WordPress.DB.PreparedSQL
+				'categories'  => AJCore_Finance_Store::category_names(),
+				'category_list' => AJCore_Finance_Store::categories(),
 				'runs'        => $runs,
 				'next_sync'   => $next ? gmdate( 'c', $next ) : null,
 				'webhook_url' => AJCore_Finance_Store::webhook_url(),
@@ -253,6 +256,76 @@ class AJCore_Finance_API {
 	}
 
 	/**
+	 * Category list. Body op:
+	 *  add    {name, group}                  group = expense | income | other
+	 *  update {id, name?, group?}            a rename also renames it on every transaction and rule
+	 *  remove {id, move_to}                  transactions and rules move to move_to ('' = uncategorized; rules are deleted)
+	 */
+	public static function category_save( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db  = AJCore_Finance_Store::db();
+		$ct  = AJCore_Finance_Store::t( 'categories' );
+		$tt  = AJCore_Finance_Store::t( 'transactions' );
+		$rt  = AJCore_Finance_Store::t( 'rules' );
+		$in  = self::body( $req );
+		$op  = (string) ( $in['op'] ?? '' );
+		$grp = in_array( (string) ( $in['group'] ?? '' ), array( 'expense', 'income', 'other' ), true ) ? (string) $in['group'] : '';
+		$nm  = substr( trim( sanitize_text_field( (string) ( $in['name'] ?? '' ) ) ), 0, 128 );
+		AJCore_Finance_Store::categories(); // seed
+		$cur = ! empty( $in['id'] ) ? $db->get_row( $db->prepare( "SELECT * FROM `{$ct}` WHERE id = %d", (int) $in['id'] ), ARRAY_A ) : null; // phpcs:ignore WordPress.DB.PreparedSQL
+		$msg = '';
+		if ( 'add' === $op ) {
+			if ( '' === $nm ) {
+				return new WP_Error( 'fin_param', 'Enter a name.', array( 'status' => 400 ) );
+			}
+			if ( $db->get_var( $db->prepare( "SELECT id FROM `{$ct}` WHERE name = %s", $nm ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
+				return new WP_Error( 'fin_param', 'That category already exists.', array( 'status' => 400 ) );
+			}
+			AJCore_Finance_Store::add_category( $nm, $grp ? $grp : 'expense' );
+			$msg = "Added {$nm}.";
+		} elseif ( 'update' === $op && $cur ) {
+			$upd = array();
+			if ( $grp ) {
+				$upd['grp'] = $grp;
+			}
+			if ( '' !== $nm && $nm !== $cur['name'] ) {
+				if ( $db->get_var( $db->prepare( "SELECT id FROM `{$ct}` WHERE name = %s", $nm ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
+					return new WP_Error( 'fin_param', "{$nm} already exists: remove {$cur['name']} and move its transactions there instead.", array( 'status' => 400 ) );
+				}
+				$upd['name'] = $nm;
+				$n           = (int) $db->query( $db->prepare( "UPDATE `{$tt}` SET category = %s WHERE category = %s", $nm, $cur['name'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+				$db->query( $db->prepare( "UPDATE `{$rt}` SET category = %s WHERE category = %s", $nm, $cur['name'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+				$msg = "Renamed {$cur['name']} to {$nm} ({$n} transaction(s)).";
+			}
+			if ( $upd ) {
+				$db->update( $ct, $upd, array( 'id' => (int) $cur['id'] ) );
+			}
+			$msg = $msg ? $msg : 'Saved.';
+		} elseif ( 'remove' === $op && $cur ) {
+			$to = substr( trim( sanitize_text_field( (string) ( $in['move_to'] ?? '' ) ) ), 0, 128 );
+			if ( $to === $cur['name'] ) {
+				return new WP_Error( 'fin_param', 'Pick a different category to move to.', array( 'status' => 400 ) );
+			}
+			if ( '' !== $to ) {
+				AJCore_Finance_Store::add_category( $to, $cur['grp'] );
+			}
+			$n = (int) $db->query( $db->prepare( "UPDATE `{$tt}` SET category = %s WHERE category = %s", $to, $cur['name'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			if ( '' === $to ) {
+				$db->query( $db->prepare( "DELETE FROM `{$rt}` WHERE category = %s AND kind = ''", $cur['name'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+				$db->query( $db->prepare( "UPDATE `{$rt}` SET category = '' WHERE category = %s", $cur['name'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			} else {
+				$db->query( $db->prepare( "UPDATE `{$rt}` SET category = %s WHERE category = %s", $to, $cur['name'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			}
+			$db->delete( $ct, array( 'id' => (int) $cur['id'] ) );
+			$msg = "Removed {$cur['name']}; {$n} transaction(s) " . ( '' === $to ? 'are uncategorized now.' : "moved to {$to}." );
+		} else {
+			return new WP_Error( 'fin_param', 'Unknown operation or category.', array( 'status' => 400 ) );
+		}
+		AJCore_Finance_Store::log_change( 0, 'category_' . $op, $in, 'ok', array( 'message' => $msg ) );
+		return rest_ensure_response( array( 'category_list' => AJCore_Finance_Store::categories(), 'message' => $msg ) );
+	}
+
+	/**
 	 * Category rule: add (match_text, category, kind), update (id + fields) or delete (id, delete: true).
 	 * A new or changed rule is applied to existing uncategorized transactions right away.
 	 */
@@ -275,6 +348,7 @@ class AJCore_Finance_API {
 		if ( strlen( $row['match_text'] ) < 3 || ( '' === $row['category'] && '' === $row['kind'] ) ) {
 			return new WP_Error( 'fin_param', 'Enter at least 3 characters to match and a category (or type).', array( 'status' => 400 ) );
 		}
+		AJCore_Finance_Store::add_category( $row['category'] );
 		if ( $id ) {
 			$db->update( $rt, $row, array( 'id' => $id ) );
 		} else {
@@ -390,7 +464,8 @@ class AJCore_Finance_API {
 		}
 		$upd = array();
 		if ( array_key_exists( 'category', $in ) ) {
-			$upd['category'] = substr( sanitize_text_field( (string) $in['category'] ), 0, 128 );
+			$upd['category'] = substr( trim( sanitize_text_field( (string) $in['category'] ) ), 0, 128 );
+			AJCore_Finance_Store::add_category( $upd['category'] ); // a new name typed on a transaction joins the list
 		}
 		if ( array_key_exists( 'memo', $in ) ) {
 			$upd['memo'] = sanitize_textarea_field( (string) $in['memo'] );
@@ -491,7 +566,6 @@ class AJCore_Finance_API {
 		$cats  = (array) $db->get_results( "SELECT t.category AS category, COUNT(*) AS n, SUM(ABS(t.amount)) AS total FROM `{$tt}` t WHERE {$base} AND {$kind} = 'expense' GROUP BY t.category ORDER BY total DESC LIMIT 200", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
 		$month = (array) $db->get_results( "SELECT DATE_FORMAT(t.posted_date, '%Y-%m') AS month, SUM(CASE WHEN {$kind} = 'expense' THEN ABS(t.amount) ELSE 0 END) AS expense, SUM(CASE WHEN {$kind} = 'income' THEN ABS(t.amount) ELSE 0 END) AS income FROM `{$tt}` t WHERE {$base} GROUP BY month ORDER BY month DESC LIMIT 24", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
 		$ents  = (array) $db->get_results( "SELECT a.entity_id AS entity_id, SUM(CASE WHEN {$kind} = 'expense' THEN ABS(t.amount) ELSE 0 END) AS expense, SUM(CASE WHEN {$kind} = 'income' THEN ABS(t.amount) ELSE 0 END) AS income, COUNT(*) AS n FROM `{$tt}` t JOIN `{$at}` a ON a.id = t.account_id WHERE {$base} GROUP BY a.entity_id ORDER BY expense DESC", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
-		$used  = (array) $db->get_col( "SELECT DISTINCT category FROM `{$tt}` WHERE category <> '' ORDER BY category" ); // phpcs:ignore WordPress.DB.PreparedSQL
 		return rest_ensure_response(
 			array(
 				'transactions' => $rows,
@@ -511,7 +585,7 @@ class AJCore_Finance_API {
 						return array( 'month' => $m['month'], 'expense' => round( (float) $m['expense'], 2 ), 'income' => round( (float) $m['income'], 2 ) );
 					}, $month ) ),
 				),
-				'categories'   => array_values( array_unique( array_merge( AJCore_Finance_Store::DEFAULT_CATEGORIES, $used ) ) ),
+				'categories'   => AJCore_Finance_Store::category_names(),
 			)
 		);
 	}
