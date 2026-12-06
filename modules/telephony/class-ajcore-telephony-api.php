@@ -159,11 +159,7 @@ class AJCore_Telephony_API {
 				'account'       => self::account_out( $acct ),
 				'runs'          => $runs,
 				'next_sync'     => wp_next_scheduled( AJCore_Telephony_Sync::CRON ) ? gmdate( 'c', wp_next_scheduled( AJCore_Telephony_Sync::CRON ) ) : null,
-				'zoom_app_help' => array(
-					'Zoom Marketplace, Develop, Build App, Server-to-Server OAuth, created by the account super admin.',
-					'Scopes: Zoom Phone read and write (admin), Users read (admin). Optional: Account and Billing read (admin) for plans and invoices.',
-					'Activate the app, then paste Account ID, Client ID and Client Secret here.',
-				),
+				'zoom_app_help' => AJCore_Telephony_Store::zoom_app_steps(),
 			)
 		);
 	}

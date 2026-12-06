@@ -122,11 +122,15 @@ class AJCore_Telephony_Admin {
 							<button class="button" name="do" value="connect"<?php echo $dis; // phpcs:ignore ?>>Save + connect</button>
 							<button class="button" name="do" value="sync"<?php echo ( $acct && $own ) ? '' : ' disabled'; ?>>Sync now</button>
 						</p>
-						<details><summary style="cursor:pointer;color:#646970">Creating the Zoom app</summary>
-							<ol style="color:#646970">
-								<li>Zoom Marketplace → Develop → Build App → Server-to-Server OAuth, as the account super admin.</li>
-								<li>Scopes: Zoom Phone read + write (admin), Users read (admin). Optional: Account / Billing read (admin).</li>
-								<li>Activate the app; paste Account ID, Client ID, Client Secret here.</li>
+						<details<?php echo AJCore_Telephony_Zoom::configured() ? '' : ' open'; ?>><summary style="cursor:pointer;font-weight:600">Set up the Zoom app</summary>
+							<ol style="margin-top:6px">
+								<?php foreach ( AJCore_Telephony_Store::zoom_app_steps() as $step ) : ?>
+									<li style="margin-bottom:4px"><?php echo esc_html( $step['text'] ); ?>
+										<?php foreach ( $step['links'] as $l ) : ?>
+											<br><a href="<?php echo esc_url( $l['url'] ); ?>" target="_blank" rel="noopener noreferrer"><?php echo esc_html( $l['label'] ); ?> ↗</a>
+										<?php endforeach; ?>
+									</li>
+								<?php endforeach; ?>
 							</ol>
 						</details>
 					</div>

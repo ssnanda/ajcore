@@ -117,6 +117,23 @@ class AJCore_Telephony_Store {
 		return array_values( array_unique( $days ) );
 	}
 
+	/**
+	 * Steps for creating the Zoom app, shown in AJOps and wp-admin. Created Apps (marketplace.zoom.us/user/build) is the one direct
+	 * Marketplace link; Zoom publishes no URL for creating an S2S app or for an app's tabs, so the text says where to click. Each step: text, links[] (label, url).
+	 */
+	public static function zoom_app_steps() {
+		$name = class_exists( 'AJCore_Extensions' ) && method_exists( 'AJCore_Extensions', 'site_client_name' ) ? AJCore_Extensions::site_client_name() . 'Telephony' : 'AJCoreTelephony';
+		return array(
+			array( 'text' => 'Open Created Apps in the Zoom App Marketplace, signed in as the account owner or a super admin. If the link lands on the Marketplace home instead, click Developers (lower left), then Created Apps.', 'links' => array( array( 'label' => 'Created Apps', 'url' => 'https://marketplace.zoom.us/user/build' ), array( 'label' => 'Marketplace home', 'url' => 'https://marketplace.zoom.us/' ) ) ),
+			array( 'text' => 'Click + (Build an app), choose "Server-to-Server OAuth app", click Create, and name it ' . $name . '.', 'links' => array( array( 'label' => 'Zoom guide: create a Server-to-Server OAuth app', 'url' => 'https://developers.zoom.us/docs/internal-apps/create/' ) ) ),
+			array( 'text' => 'App Credentials tab: copy Account ID, Client ID and Client Secret into the fields on this page.', 'links' => array() ),
+			array( 'text' => 'Information tab: fill in company name, developer name and email (Zoom requires them before activation).', 'links' => array() ),
+			array( 'text' => 'Scopes tab → Add Scopes. Phone: tick every admin read and write scope. User: tick "View users" (read, admin). Optional, for plans and invoices: Account and Billing read (admin).', 'links' => array( array( 'label' => 'Zoom scopes reference', 'url' => 'https://developers.zoom.us/docs/internal-apps/oauth-scopes-overview/' ) ) ),
+			array( 'text' => 'Activation tab → Activate your app.', 'links' => array() ),
+			array( 'text' => 'Back here: click Save + connect. Any ✕ in Capabilities means a scope is missing: reopen the app from Created Apps, add the scope, then Save + connect again.', 'links' => array( array( 'label' => 'Created Apps', 'url' => 'https://marketplace.zoom.us/user/build' ) ) ),
+		);
+	}
+
 	// ── schema ───────────────────────────────────────────────────────────────────
 
 	public static function ensure_schema() {
