@@ -67,7 +67,8 @@ class AJCore_Finance_API {
 			array( 'POST', '/ops/finance/items/{id}/remove', 'Disconnect an institution at Plaid; its accounts and transactions stay.' ),
 			array( 'POST', '/ops/finance/accounts/{id}', 'Nickname / hide an account.' ),
 			array( 'POST', '/ops/finance/categories', 'Category list: add, rename (updates transactions and rules), set group, remove (move transactions to another category or uncategorized).' ),
-			array( 'POST', '/ops/finance/rules', 'Category rule: description contains X → category / type; applied to uncategorized now and after each sync.' ),
+			array( 'POST', '/ops/finance/rules', 'Category rule: description contains X → category / type; applied to uncategorized now and after each sync. Edit moves rows it set; delete with undo clears them.' ),
+			array( 'POST', '/ops/finance/rules/preview', 'Preview a rule: matches, uncategorized it would label, already categorized, rows it labelled, sample.' ),
 			array( 'POST', '/ops/finance/entities', 'Create / rename / archive an entity (business) that owns accounts.' ),
 			array( 'POST', '/ops/finance/accounts/{id}/purge', 'Remove an account and delete its transactions here (confirm: true); not imported again.' ),
 			array( 'POST', '/ops/finance/accounts/{id}/restore', 'Undo a purge; history is re-read.' ),
@@ -97,6 +98,7 @@ class AJCore_Finance_API {
 		$r( '/accounts/(?P<id>\d+)', 'POST', 'account_update' );
 		$r( '/entities', 'POST', 'entity_save' );
 		$r( '/rules', 'POST', 'rule_save' );
+		$r( '/rules/preview', 'POST', 'rule_preview' );
 		$r( '/categories', 'POST', 'category_save' );
 		$r( '/accounts/(?P<id>\d+)/purge', 'POST', 'account_purge' );
 		$r( '/accounts/(?P<id>\d+)/restore', 'POST', 'account_restore' );
@@ -336,9 +338,17 @@ class AJCore_Finance_API {
 		$in = self::body( $req );
 		$id = (int) ( $in['id'] ?? 0 );
 		if ( $id && ! empty( $in['delete'] ) ) {
+			// undo=true also clears what this rule labelled (see rule_set_where); hand-set rows are never touched.
+			$undone = 0;
+			$old    = $db->get_row( $db->prepare( "SELECT match_text, category, kind FROM `{$rt}` WHERE id = %d", $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+			if ( $old && ! empty( $in['undo'] ) && '' !== $old['category'] ) {
+				$tt     = AJCore_Finance_Store::t( 'transactions' );
+				$kind   = '' !== $old['kind'] ? $db->prepare( 'kind = IF(kind = %s, \'\', kind), ', $old['kind'] ) : '';
+				$undone = (int) $db->query( "UPDATE `{$tt}` SET category = '', {$kind}edited_by = '', edited_at = NULL WHERE " . self::rule_set_where( $old ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			}
 			$db->delete( $rt, array( 'id' => $id ) );
-			AJCore_Finance_Store::log_change( 0, 'rule_delete', array( 'rule_id' => $id ), 'ok', null );
-			return rest_ensure_response( array( 'rules' => AJCore_Finance_Store::rules(), 'applied' => 0 ) );
+			AJCore_Finance_Store::log_change( 0, 'rule_delete', array( 'rule_id' => $id, 'undo' => ! empty( $in['undo'] ) ), 'ok', array( 'undone' => $undone ) );
+			return rest_ensure_response( array( 'rules' => AJCore_Finance_Store::rules(), 'applied' => 0, 'undone' => $undone ) );
 		}
 		$row = array(
 			'match_text' => substr( trim( sanitize_text_field( (string) ( $in['match_text'] ?? '' ) ) ), 0, 191 ),
@@ -349,15 +359,81 @@ class AJCore_Finance_API {
 			return new WP_Error( 'fin_param', 'Enter at least 3 characters to match and a category (or type).', array( 'status' => 400 ) );
 		}
 		AJCore_Finance_Store::add_category( $row['category'] );
+		$moved = 0;
 		if ( $id ) {
+			$old = $db->get_row( $db->prepare( "SELECT match_text, category FROM `{$rt}` WHERE id = %d", $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
 			$db->update( $rt, $row, array( 'id' => $id ) );
+			// Category changed: rows this rule categorized earlier (edited_by 'rule', still on the old category,
+			// matching the old text) follow it. Rows staff set by hand are never touched.
+			if ( $old && '' !== $old['category'] && '' !== $row['category'] && $old['category'] !== $row['category'] ) {
+				$tt    = AJCore_Finance_Store::t( 'transactions' );
+				$like  = '%' . $db->esc_like( trim( $old['match_text'] ) ) . '%';
+				$moved = (int) $db->query( $db->prepare( "UPDATE `{$tt}` SET category = %s WHERE edited_by = 'rule' AND category = %s AND ( name LIKE %s OR merchant LIKE %s )", $row['category'], $old['category'], $like, $like ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			}
 		} else {
 			$db->insert( $rt, $row + array( 'created_by' => AJCore_Finance_Store::user_login(), 'created_at' => AJCore_Finance_Store::now() ) );
 			$id = (int) $db->insert_id;
 		}
 		$n = AJCore_Finance_Store::apply_rules( $id );
-		AJCore_Finance_Store::log_change( 0, 'rule_save', array( 'rule_id' => $id ) + $row, 'ok', array( 'applied' => $n ) );
-		return rest_ensure_response( array( 'rules' => AJCore_Finance_Store::rules(), 'applied' => $n ) );
+		AJCore_Finance_Store::log_change( 0, 'rule_save', array( 'rule_id' => $id ) + $row, 'ok', array( 'applied' => $n, 'moved' => $moved ) );
+		return rest_ensure_response( array( 'rules' => AJCore_Finance_Store::rules(), 'applied' => $n, 'moved' => $moved ) );
+	}
+
+	/**
+	 * WHERE clause for "transactions this rule labelled": set by a rule (edited_by 'rule', i.e. no staff edit since),
+	 * still on the rule's category, and matching its text. Used by rule delete-with-undo and the preview.
+	 */
+	private static function rule_set_where( array $rule ) {
+		$db   = AJCore_Finance_Store::db();
+		$like = '%' . $db->esc_like( trim( (string) $rule['match_text'] ) ) . '%';
+		return $db->prepare( "edited_by = 'rule' AND category = %s AND ( name LIKE %s OR merchant LIKE %s )", (string) $rule['category'], $like, $like );
+	}
+
+	/**
+	 * Preview a rule before saving (or an existing rule): body match_text, category, id (optional).
+	 * Returns total matches, how many are uncategorized (the rule would label them), how many already have another
+	 * category (left alone), how many this rule labelled (id given: what "delete + undo" would clear), and a sample.
+	 */
+	public static function rule_preview( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db    = AJCore_Finance_Store::db();
+		$tt    = AJCore_Finance_Store::t( 'transactions' );
+		$at    = AJCore_Finance_Store::t( 'accounts' );
+		$in    = self::body( $req );
+		$match = trim( sanitize_text_field( (string) ( $in['match_text'] ?? '' ) ) );
+		if ( strlen( $match ) < 3 ) {
+			return new WP_Error( 'fin_param', 'Enter at least 3 characters.', array( 'status' => 400 ) );
+		}
+		$cat   = sanitize_text_field( (string) ( $in['category'] ?? '' ) );
+		$like  = '%' . $db->esc_like( $match ) . '%';
+		$w     = $db->prepare( 't.removed_at IS NULL AND ( t.name LIKE %s OR t.merchant LIKE %s )', $like, $like );
+		$c     = $db->get_row( "SELECT COUNT(*) AS total, SUM(t.category = '') AS uncategorized, " . $db->prepare( 'SUM(t.category = %s) AS same', $cat ) . ", COALESCE(SUM(t.amount), 0) AS amount FROM `{$tt}` t WHERE {$w}", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		$by    = 0;
+		$id    = (int) ( $in['id'] ?? 0 );
+		if ( $id ) {
+			$rule = $db->get_row( $db->prepare( 'SELECT match_text, category FROM `' . AJCore_Finance_Store::t( 'rules' ) . '` WHERE id = %d', $id ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+			if ( $rule && '' !== $rule['category'] ) {
+				$by = (int) $db->get_var( "SELECT COUNT(*) FROM `{$tt}` WHERE " . self::rule_set_where( $rule ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			}
+		}
+		$sample = (array) $db->get_results( "SELECT t.id, t.posted_date, t.name, t.merchant, t.amount, t.currency, t.category, t.edited_by, a.nickname AS account_nickname, a.name AS account_name, a.mask AS account_mask FROM `{$tt}` t LEFT JOIN `{$at}` a ON a.id = t.account_id WHERE {$w} ORDER BY t.category <> '', t.posted_date DESC LIMIT 50", ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		foreach ( $sample as &$row ) {
+			$row['id']     = (int) $row['id'];
+			$row['amount'] = (float) $row['amount'];
+		}
+		unset( $row );
+		$total = (int) ( $c['total'] ?? 0 );
+		$unc   = (int) ( $c['uncategorized'] ?? 0 );
+		$same  = '' !== $cat ? (int) ( $c['same'] ?? 0 ) : 0;
+		return rest_ensure_response( array(
+			'total'         => $total,
+			'uncategorized' => $unc,
+			'other'         => max( 0, $total - $unc - $same ),
+			'same'          => $same,
+			'by_rule'       => $by,
+			'amount'        => (float) ( $c['amount'] ?? 0 ),
+			'sample'        => $sample,
+		) );
 	}
 
 	/**
