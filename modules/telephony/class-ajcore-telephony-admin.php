@@ -60,7 +60,11 @@ class AJCore_Telephony_Admin {
 				self::notice( false, $a->get_error_message() );
 			} else {
 				AJCore_Telephony_Store::log_change( (int) $a['id'], 0, 'connect', null, null, null, 'ok', array( 'via' => 'wp-admin' ) );
-				self::notice( true, 'Connected and probed (' . $a['status'] . ').' );
+				$caps = AJCore_Telephony_Store::unjson( $a['capabilities'] );
+				$ok   = count( array_filter( $caps, static function ( $c ) {
+					return ! empty( $c['ok'] );
+				} ) );
+				self::notice( $ok > 0, $ok ? 'Connected: ' . $ok . ' of ' . count( $caps ) . ' checks passed.' : 'Zoom accepted the credentials but the app has no usable scopes yet. Add the scopes listed below in Zoom, then Save + connect again.' );
 			}
 		} elseif ( 'sync' === $do ) {
 			$acct = AJCore_Telephony_Store::zoom_account();
@@ -115,7 +119,7 @@ class AJCore_Telephony_Admin {
 						<table class="form-table" role="presentation" style="margin-top:0">
 							<tr><th style="padding:6px 0;width:9rem">Account ID</th><td style="padding:6px 0"><input class="regular-text" name="zoom_account_id" value="<?php echo esc_attr( $s['zoom_account_id'] ); ?>"<?php echo $dis; // phpcs:ignore ?> /></td></tr>
 							<tr><th style="padding:6px 0">Client ID</th><td style="padding:6px 0"><input class="regular-text" name="zoom_client_id" value="<?php echo esc_attr( $s['zoom_client_id'] ); ?>"<?php echo $dis; // phpcs:ignore ?> /></td></tr>
-							<tr><th style="padding:6px 0">Client secret</th><td style="padding:6px 0"><input class="regular-text" type="password" name="zoom_client_secret" value="" autocomplete="new-password" placeholder="<?php echo $s['zoom_secret_set'] ? esc_attr__( 'Saved; leave blank to keep', 'ajcore' ) : ''; ?>"<?php echo $dis; // phpcs:ignore ?> /></td></tr>
+							<tr><th style="padding:6px 0">Client secret</th><td style="padding:6px 0"><input class="regular-text" type="password" name="zoom_client_secret" value="" autocomplete="new-password" placeholder="<?php echo $s['zoom_secret_set'] ? esc_attr( 'Saved (' . $s['zoom_secret_hint'] . '); leave blank to keep' ) : ''; ?>"<?php echo $dis; // phpcs:ignore ?> /></td></tr>
 						</table>
 						<p>
 							<button class="button button-primary" name="do" value="save">Save</button>
@@ -152,6 +156,11 @@ class AJCore_Telephony_Admin {
 					</div>
 				</div>
 
+				<?php $missing = AJCore_Telephony_Zoom::missing_scopes( $caps ); ?>
+				<?php if ( $missing ) : ?>
+					<div class="notice notice-warning inline" style="max-width:1170px"><p><strong>Add these scopes to the Zoom app</strong> (<a href="https://marketplace.zoom.us/user/build" target="_blank" rel="noopener noreferrer">Zoom Developers ↗</a> → your app → Scopes), activate it, then Save + connect again:</p>
+						<p><?php echo implode( ' ', array_map( static function ( $m ) { return '<code>' . esc_html( $m ) . '</code>'; }, $missing ) ); // phpcs:ignore ?></p></div>
+				<?php endif; ?>
 				<?php if ( $caps ) : ?>
 					<div class="card" style="max-width:1200px">
 						<h2 class="title" style="margin-top:0">Capabilities <span style="font-weight:400;color:#646970;font-size:12px">probed <?php echo $fmt( $acct['probed_at'] ); // phpcs:ignore ?></span></h2>

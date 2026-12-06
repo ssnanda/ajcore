@@ -194,6 +194,23 @@ class AJCore_Telephony_Zoom {
 		return $out;
 	}
 
+	/** Scope names Zoom said are missing ("does not contain scopes: [a, b]"), across the probe results. */
+	public static function missing_scopes( array $caps ) {
+		$out = array();
+		foreach ( $caps as $c ) {
+			if ( ! empty( $c['error'] ) && preg_match( '/scopes?:\s*\[([^\]]+)\]/i', (string) $c['error'], $m ) ) {
+				foreach ( preg_split( '/[\s,]+/', $m[1] ) as $scope ) {
+					if ( '' !== $scope ) {
+						$out[ $scope ] = true;
+					}
+				}
+			}
+		}
+		$out = array_keys( $out );
+		sort( $out );
+		return $out;
+	}
+
 	public static function can( $account, $cap ) {
 		$caps = AJCore_Telephony_Store::unjson( $account ? $account['capabilities'] : '' );
 		return ! empty( $caps[ $cap ]['ok'] );
