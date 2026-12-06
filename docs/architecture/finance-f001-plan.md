@@ -33,12 +33,15 @@ Later (from finance-banking.md, picked up as the 2026 taxes need them)
 16. [ ] Phase 3: billable expenses → invoices.
 17. [ ] Phase 4: rules and suggestions.
 18. [ ] Phase 5: reports, tax mappings, Schedule E/C, exports, tax package.
+19. [x] SimpleFIN Bridge as a second provider, built 2026-12-06, untested. Labelled paid ($1.50/month or $15/year) with a link to its site; Setup Token claim; syncs every 6 hours; 90-day windows filled back to 730 days; pending settled once posted. Was: Maybe later: SimpleFIN Bridge as a second provider (personal-use, read-only; up to 25 institutions and 25 apps for $1.50/month or $15/year plus tax, per its signup page 2026-12-06) if more than Plaid's 10 free Trial connections are needed.
 
 ## Notes
 
+- Pending (2026-12-06): pending charges are imported and settled when posted (Plaid: pending_transaction_id + removed list; SimpleFIN: same id updated, or flagged pending_gone when no longer returned; the recent window reaches back to the oldest open pending row). Lists and totals show posted only unless Include pending is ticked.
+
 - Plaid sign convention: positive = money out. Stored as Plaid sends it plus a normalized signed amount (inflow positive).
 - 730 days is fixed per item at link time. An item linked with less history needs a re-link to get more.
-- Plaid free self-use access: check in the Plaid dashboard which environment the keys are for. Sandbox has test banks only.
+- Plaid plan (2026-12-06): free Trial plan, Transactions only, 10 Production Items (one Item = one bank login, may hold several accounts). No paid production application submitted. Beyond 10: Pay As You Go, billed per connected account per month (rate shown in the Plaid Dashboard), or SimpleFIN (item 19), or file imports (F003).
 
 ## Implementation map (F001)
 

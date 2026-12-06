@@ -18,7 +18,7 @@ class AJCore_Finance_Store {
 
 	const OPTION        = 'ajcore_finance';
 	const SCHEMA_OPTION = 'ajcore_finance_schema';
-	const SCHEMA        = 1;
+	const SCHEMA        = 2; // 2: accounts.institution (SimpleFIN: one item covers several institutions)
 
 	public static function db() {
 		if ( function_exists( 'ajcore_get_portal_db' ) ) {
@@ -194,6 +194,7 @@ class AJCore_Finance_Store {
 				provider VARCHAR(32) NOT NULL DEFAULT 'plaid',
 				external_id VARCHAR(191) NOT NULL,
 				name VARCHAR(191) NOT NULL DEFAULT '',
+				institution VARCHAR(191) NOT NULL DEFAULT '',
 				official_name VARCHAR(191) NOT NULL DEFAULT '',
 				nickname VARCHAR(191) NOT NULL DEFAULT '',
 				mask VARCHAR(16) NOT NULL DEFAULT '',
@@ -267,6 +268,11 @@ class AJCore_Finance_Store {
 		);
 		foreach ( $sql as $name => $cols ) {
 			$db->query( 'CREATE TABLE IF NOT EXISTS `' . self::t( $name ) . "` ( {$cols} ) {$c}" ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		}
+		// Columns added after a table was first created.
+		$acc = self::t( 'accounts' );
+		if ( ! $db->get_var( $db->prepare( "SHOW COLUMNS FROM `{$acc}` LIKE %s", 'institution' ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$db->query( "ALTER TABLE `{$acc}` ADD COLUMN institution VARCHAR(191) NOT NULL DEFAULT '' AFTER name" ); // phpcs:ignore WordPress.DB.PreparedSQL
 		}
 		update_option( self::SCHEMA_OPTION, self::SCHEMA, false );
 		return $done = true;

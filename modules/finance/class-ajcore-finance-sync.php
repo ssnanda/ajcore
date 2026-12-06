@@ -36,7 +36,7 @@ class AJCore_Finance_Sync {
 
 	public static function cron() {
 		$s = AJCore_Finance_Store::settings();
-		if ( empty( $s['enabled'] ) || empty( $s['sync_enabled'] ) || ! AJCore_Finance_Plaid::configured() ) {
+		if ( empty( $s['enabled'] ) || empty( $s['sync_enabled'] ) ) {
 			return;
 		}
 		self::run_all( 'cron' );
@@ -44,7 +44,7 @@ class AJCore_Finance_Sync {
 
 	/** item_id 0 = all items of this site. */
 	public static function soon( $item_id = 0 ) {
-		if ( ! AJCore_Finance_Store::enabled() || ! AJCore_Finance_Plaid::configured() ) {
+		if ( ! AJCore_Finance_Store::enabled() ) {
 			return;
 		}
 		if ( $item_id ) {
@@ -71,9 +71,51 @@ class AJCore_Finance_Sync {
 	public static function run_all( $trigger ) {
 		$out = array();
 		foreach ( self::own_items() as $i ) {
+			// SimpleFIN: about 24 requests a day, so the hourly job only picks it up every 6 hours.
+			if ( 'simplefin' === $i['provider'] && 'cron' === $trigger && '' !== AJCore_Finance_SimpleFIN::wait_reason( $i, 'cron' ) ) {
+				continue;
+			}
+			if ( 'plaid' === $i['provider'] && ! AJCore_Finance_Plaid::configured() ) {
+				continue; // keys removed or the other environment selected
+			}
 			$out[] = self::run( (int) $i['id'], $trigger );
 		}
 		return $out;
+	}
+
+	/** Add a SimpleFIN Bridge connection from a Setup Token, then run the first sync. */
+	public static function simplefin_claim( $setup_token ) {
+		AJCore_Finance_Store::ensure_schema();
+		$access = AJCore_Finance_SimpleFIN::claim( $setup_token );
+		if ( is_wp_error( $access ) ) {
+			AJCore_Finance_Store::log_change( 0, 'simplefin_claim', null, 'failed', array( 'error' => $access->get_error_message() ) );
+			return $access;
+		}
+		$p   = wp_parse_url( $access );
+		$ext = 'sfin:' . sha1( (string) ( $p['host'] ?? '' ) . '|' . (string) ( $p['user'] ?? '' ) );
+		$db  = AJCore_Finance_Store::db();
+		$tbl = AJCore_Finance_Store::t( 'items' );
+		$row = array(
+			'env'              => 'live',
+			'institution_name' => 'SimpleFIN Bridge',
+			'owner_site'       => AJCore_Finance_Store::site(),
+			'access_token'     => AJCore_Finance_Store::encrypt( $access ),
+			'status'           => 'ok',
+			'error_code'       => '',
+			'error_message'    => null,
+			'removed_at'       => null,
+		);
+		$cur = AJCore_Finance_Store::item_by_ext( 'simplefin', $ext );
+		if ( $cur ) {
+			$db->update( $tbl, $row, array( 'id' => (int) $cur['id'] ) );
+			$id = (int) $cur['id'];
+		} else {
+			$db->insert( $tbl, array_merge( $row, array( 'provider' => 'simplefin', 'external_id' => $ext, 'days_requested' => AJCore_Finance_SimpleFIN::HISTORY_DAYS, 'created_by' => AJCore_Finance_Store::user_login(), 'created_at' => AJCore_Finance_Store::now() ) ) );
+			$id = (int) $db->insert_id;
+		}
+		AJCore_Finance_Store::log_change( $id, 'simplefin_claim', null, 'ok', null );
+		self::run( $id, 'link' );
+		return AJCore_Finance_Store::item( $id );
 	}
 
 	// ── link ────────────────────────────────────────────────────────────────────
@@ -86,6 +128,9 @@ class AJCore_Finance_Sync {
 			$item = AJCore_Finance_Store::item( $item_id );
 			if ( ! $item || ! AJCore_Finance_Store::is_owner( $item ) ) {
 				return new WP_Error( 'fin_owner', $item ? 'This institution is managed from ' . $item['owner_site'] . '.' : 'Not found.' );
+			}
+			if ( 'plaid' !== $item['provider'] ) {
+				return new WP_Error( 'fin_provider', 'SimpleFIN connections are fixed at SimpleFIN Bridge (' . AJCore_Finance_SimpleFIN::SITE . '); if the token was disabled, add the connection again with a new Setup Token.' );
 			}
 			$token = AJCore_Finance_Store::decrypt( $item['access_token'] );
 		}
@@ -143,7 +188,8 @@ class AJCore_Finance_Sync {
 		if ( ! AJCore_Finance_Store::is_owner( $item ) ) {
 			return new WP_Error( 'fin_owner', 'This institution is managed from ' . $item['owner_site'] . '.' );
 		}
-		$r = AJCore_Finance_Plaid::remove_item( AJCore_Finance_Store::decrypt( $item['access_token'] ) );
+		// SimpleFIN has no API to revoke a token: forget it here; the user disables it at SimpleFIN Bridge.
+		$r = 'plaid' === $item['provider'] ? AJCore_Finance_Plaid::remove_item( AJCore_Finance_Store::decrypt( $item['access_token'] ) ) : array( 'error' => '', 'error_code' => '' );
 		// ITEM_NOT_FOUND means Plaid already forgot it; removing locally is still right.
 		if ( '' !== $r['error'] && 'ITEM_NOT_FOUND' !== $r['error_code'] && 'INVALID_ACCESS_TOKEN' !== $r['error_code'] ) {
 			AJCore_Finance_Store::log_change( $item_id, 'remove', null, 'failed', array( 'error' => $r['error'] ) );
@@ -238,6 +284,12 @@ class AJCore_Finance_Sync {
 		if ( ! AJCore_Finance_Store::is_owner( $item ) ) {
 			return new WP_Error( 'fin_owner', 'This institution syncs on ' . $item['owner_site'] . '.' );
 		}
+		if ( 'simplefin' === $item['provider'] ) {
+			$wait = AJCore_Finance_SimpleFIN::wait_reason( $item, $trigger );
+			if ( '' !== $wait ) {
+				return new WP_Error( 'fin_wait', $wait );
+			}
+		}
 		if ( ! self::lock( $item ) ) {
 			return new WP_Error( 'fin_locked', 'A sync for this institution is already running.' );
 		}
@@ -250,13 +302,17 @@ class AJCore_Finance_Sync {
 		$errors = array();
 		$more   = false;
 		try {
-			$acct_err = self::refresh_accounts( $item );
-			if ( '' !== $acct_err ) {
-				$errors[] = 'accounts: ' . $acct_err;
-			}
-			$item = AJCore_Finance_Store::item( $item_id );
-			if ( in_array( $item['status'], array( 'ok' ), true ) ) {
-				$more = self::pull( $item, $counts, $errors );
+			if ( 'simplefin' === $item['provider'] ) {
+				AJCore_Finance_SimpleFIN::sync( $item, $counts, $errors ); // backfill continues on the next 6-hourly run
+			} else {
+				$acct_err = self::refresh_accounts( $item );
+				if ( '' !== $acct_err ) {
+					$errors[] = 'accounts: ' . $acct_err;
+				}
+				$item = AJCore_Finance_Store::item( $item_id );
+				if ( in_array( $item['status'], array( 'ok' ), true ) ) {
+					$more = self::pull( $item, $counts, $errors );
+				}
 			}
 		} catch ( \Throwable $e ) {
 			$errors[] = $e->getMessage();

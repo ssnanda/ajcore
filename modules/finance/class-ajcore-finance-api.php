@@ -62,10 +62,11 @@ class AJCore_Finance_API {
 			array( 'POST', '/ops/finance/test', 'Check the saved Plaid keys for the selected environment.' ),
 			array( 'POST', '/ops/finance/link-token', 'Plaid Link token: new link, or update mode with item_id (reconnect).' ),
 			array( 'POST', '/ops/finance/link-exchange', 'Exchange the Plaid Link public token; stores the institution and starts the first sync.' ),
+			array( 'POST', '/ops/finance/simplefin-claim', 'Add a SimpleFIN Bridge connection from a Setup Token (paid at SimpleFIN: $1.50/month or $15/year).' ),
 			array( 'POST', '/ops/finance/sync', 'Sync one institution (item_id) or all of this site.' ),
 			array( 'POST', '/ops/finance/items/{id}/remove', 'Disconnect an institution at Plaid; its accounts and transactions stay.' ),
 			array( 'POST', '/ops/finance/accounts/{id}', 'Nickname / hide an account.' ),
-			array( 'GET', '/ops/finance/transactions', 'Transactions: account_id, from, to, q, removed=1, limit, offset.' ),
+			array( 'GET', '/ops/finance/transactions', 'Posted transactions (pending=1 adds pending): account_id, from, to, q, removed=1, limit, offset.' ),
 		);
 		foreach ( $add as $a ) {
 			$c[] = array( 'surface' => 'OPS', 'method' => $a[0], 'path' => $a[1], 'auth' => 'Admin', 'purpose' => $a[2], 'app' => 'OPS finance' );
@@ -84,6 +85,7 @@ class AJCore_Finance_API {
 		$r( '/test', 'POST', 'test_keys' );
 		$r( '/link-token', 'POST', 'link_token' );
 		$r( '/link-exchange', 'POST', 'link_exchange' );
+		$r( '/simplefin-claim', 'POST', 'simplefin_claim' );
 		$r( '/sync', 'POST', 'sync' );
 		$r( '/items/(?P<id>\d+)/remove', 'POST', 'item_remove' );
 		$r( '/accounts/(?P<id>\d+)', 'POST', 'account_update' );
@@ -109,7 +111,7 @@ class AJCore_Finance_API {
 		$items = (array) $db->get_results( 'SELECT * FROM `' . AJCore_Finance_Store::t( 'items' ) . '` ORDER BY removed_at IS NOT NULL, institution_name, id', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
 		$accts = (array) $db->get_results( 'SELECT * FROM `' . AJCore_Finance_Store::t( 'accounts' ) . '` ORDER BY type, name', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
 		$stats = array();
-		foreach ( (array) $db->get_results( 'SELECT account_id, COUNT(*) AS n, MIN(posted_date) AS first_date, MAX(posted_date) AS last_date FROM `' . AJCore_Finance_Store::t( 'transactions' ) . '` WHERE removed_at IS NULL GROUP BY account_id', ARRAY_A ) as $s ) { // phpcs:ignore WordPress.DB.PreparedSQL
+		foreach ( (array) $db->get_results( 'SELECT account_id, COUNT(*) AS n, MIN(posted_date) AS first_date, MAX(posted_date) AS last_date FROM `' . AJCore_Finance_Store::t( 'transactions' ) . '` WHERE removed_at IS NULL AND pending = 0 GROUP BY account_id', ARRAY_A ) as $s ) { // phpcs:ignore WordPress.DB.PreparedSQL
 			$stats[ (int) $s['account_id'] ] = $s;
 		}
 		$by_item = array();
@@ -133,10 +135,14 @@ class AJCore_Finance_API {
 				'site'        => AJCore_Finance_Store::site(),
 				'settings'    => AJCore_Finance_Store::public_settings(),
 				'configured'  => AJCore_Finance_Plaid::configured(),
+				'has_simplefin' => (bool) array_filter( $items, static function ( $i ) {
+					return 'simplefin' === $i['provider'] && ! $i['removed_at'];
+				} ),
 				'items'       => $items,
 				'runs'        => $runs,
 				'next_sync'   => $next ? gmdate( 'c', $next ) : null,
 				'webhook_url' => AJCore_Finance_Store::webhook_url(),
+				'simplefin'   => array( 'site' => AJCore_Finance_SimpleFIN::SITE, 'price' => AJCore_Finance_SimpleFIN::PRICE, 'every_hours' => AJCore_Finance_SimpleFIN::CRON_EVERY / 3600 ),
 			)
 		);
 	}
@@ -177,6 +183,16 @@ class AJCore_Finance_API {
 		return is_wp_error( $r ) ? self::err( $r ) : rest_ensure_response( array( 'item' => AJCore_Finance_Store::item_out( $r ) ) );
 	}
 
+	public static function simplefin_claim( WP_REST_Request $req ) {
+		$in    = self::body( $req );
+		$token = trim( (string) ( $in['setup_token'] ?? '' ) );
+		if ( '' === $token ) {
+			return new WP_Error( 'fin_param', 'Paste the SimpleFIN Setup Token.', array( 'status' => 400 ) );
+		}
+		$r = AJCore_Finance_Sync::simplefin_claim( $token );
+		return is_wp_error( $r ) ? self::err( $r ) : rest_ensure_response( array( 'item' => AJCore_Finance_Store::item_out( $r ) ) );
+	}
+
 	/** After Plaid Link in update mode: re-read the item (status, accounts) and sync. */
 	public static function sync( WP_REST_Request $req ) {
 		$in = self::body( $req );
@@ -206,6 +222,9 @@ class AJCore_Finance_API {
 		if ( array_key_exists( 'nickname', $in ) ) {
 			$upd['nickname'] = substr( sanitize_text_field( (string) $in['nickname'] ), 0, 191 );
 		}
+		if ( isset( $in['type'] ) && in_array( $in['type'], array( 'depository', 'credit', 'loan', 'investment', 'other' ), true ) ) {
+			$upd['type'] = $in['type']; // SimpleFIN does not report account types; Plaid's can be corrected too
+		}
 		if ( array_key_exists( 'hidden', $in ) ) {
 			$upd['hidden'] = ! empty( $in['hidden'] ) ? 1 : 0;
 		}
@@ -226,6 +245,9 @@ class AJCore_Finance_API {
 		$at    = AJCore_Finance_Store::t( 'accounts' );
 		$it    = AJCore_Finance_Store::t( 'items' );
 		$where = array( ! empty( $req->get_param( 'removed' ) ) ? 't.removed_at IS NOT NULL' : 't.removed_at IS NULL' );
+		if ( empty( $req->get_param( 'pending' ) ) ) {
+			$where[] = 't.pending = 0'; // posted only unless pending=1
+		}
 		$acct  = $req->get_param( 'account_id' );
 		if ( $acct ) {
 			$ids = array_filter( array_map( 'intval', explode( ',', (string) $acct ) ) );
