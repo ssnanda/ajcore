@@ -64,7 +64,7 @@ class AJCore_Telephony_Admin {
 				$ok   = count( array_filter( $caps, static function ( $c ) {
 					return ! empty( $c['ok'] );
 				} ) );
-				self::notice( $ok > 0, $ok ? 'Connected: ' . $ok . ' of ' . count( $caps ) . ' checks passed.' : 'Zoom accepted the credentials but the app has no usable scopes yet. Add the scopes listed below in Zoom, then Save + connect again.' );
+				self::notice( $ok > 0, $ok ? 'Connected: ' . $ok . ' of ' . count( $caps ) . ' checks passed.' : 'Zoom accepted the credentials but the app has no usable scopes yet. Add the scopes listed below in Zoom, then Test connection again.' );
 			}
 		} elseif ( 'sync' === $do ) {
 			$acct = AJCore_Telephony_Store::zoom_account();
@@ -105,7 +105,7 @@ class AJCore_Telephony_Admin {
 				<div class="notice notice-<?php echo $notice['ok'] ? 'success' : 'error'; ?> is-dismissible"><p><?php echo esc_html( $notice['text'] ); ?></p></div>
 			<?php endif; ?>
 			<?php if ( ! $own ) : ?>
-				<div class="notice notice-warning"><p><?php echo esc_html( 'Zoom is managed from ' . $acct['owner_site'] . '. Credentials, Connect and Sync are only available there.' ); ?></p></div>
+				<div class="notice notice-warning"><p><?php echo esc_html( 'Zoom is managed from ' . $acct['owner_site'] . '. Credentials, Test connection and Sync are only available there.' ); ?></p></div>
 			<?php endif; ?>
 
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
@@ -123,7 +123,7 @@ class AJCore_Telephony_Admin {
 						</table>
 						<p>
 							<button class="button button-primary" name="do" value="save">Save</button>
-							<button class="button" name="do" value="connect"<?php echo $dis; // phpcs:ignore ?>>Save + connect</button>
+							<button class="button" name="do" value="connect"<?php echo $dis; // phpcs:ignore ?>>Test connection</button>
 							<button class="button" name="do" value="sync"<?php echo ( $acct && $own ) ? '' : ' disabled'; ?>>Sync now</button>
 						</p>
 						<details<?php echo AJCore_Telephony_Zoom::configured() ? '' : ' open'; ?>><summary style="cursor:pointer;font-weight:600">Set up the Zoom app</summary>
@@ -160,7 +160,7 @@ class AJCore_Telephony_Admin {
 				<?php if ( $missing ) : ?>
 					<div class="card" style="max-width:1200px;border-left:4px solid #dba617">
 						<h2 class="title" style="margin-top:0">Missing scopes (<?php echo count( $missing ); ?>)</h2>
-						<p style="margin-top:0"><a href="https://marketplace.zoom.us/user/build" target="_blank" rel="noopener noreferrer">Zoom Developers ↗</a> → your app → Scopes → Add Scopes. Paste each name into the search box, tick it, then Save + connect here. These are read scopes only; keep the Phone write scopes for managing numbers, routing and offboarding.</p>
+						<p style="margin-top:0"><a href="https://marketplace.zoom.us/user/build" target="_blank" rel="noopener noreferrer">Zoom Developers ↗</a> → your app → Scopes → Add Scopes. Paste each name into the search box, tick it, then Test connection here. These are read scopes only; keep the Phone write scopes for managing numbers, routing and offboarding.</p>
 						<table class="widefat striped" style="border:0">
 							<?php foreach ( $missing as $row ) : ?>
 								<tr>

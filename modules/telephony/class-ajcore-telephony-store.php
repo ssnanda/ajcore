@@ -131,7 +131,7 @@ class AJCore_Telephony_Store {
 			array( 'text' => 'Information tab: fill in company name, developer name and email (Zoom requires them before activation).', 'links' => array() ),
 			array( 'text' => 'Scopes tab → Add Scopes. Phone: tick every admin read and write scope. User: tick "View users" (read, admin). Optional, for plans and invoices: Account and Billing read (admin).', 'links' => array( array( 'label' => 'Zoom scopes reference', 'url' => 'https://developers.zoom.us/docs/internal-apps/oauth-scopes-overview/' ) ) ),
 			array( 'text' => 'Activation tab → Activate your app.', 'links' => array() ),
-			array( 'text' => 'Back here: click Save + connect. Any ✕ in Capabilities means a scope is missing: reopen the app in the Developers area, add the scope, then Save + connect again.', 'links' => array( array( 'label' => 'Zoom Developers', 'url' => 'https://marketplace.zoom.us/user/build' ) ) ),
+			array( 'text' => 'Back here: click Test connection. Any ✕ in Capabilities means a scope is missing: reopen the app in the Developers area, add the scope, then Test connection again.', 'links' => array( array( 'label' => 'Zoom Developers', 'url' => 'https://marketplace.zoom.us/user/build' ) ) ),
 		);
 	}
 
