@@ -66,6 +66,7 @@ class AJCore_Finance_API {
 			array( 'POST', '/ops/finance/sync', 'Sync one institution (item_id) or all of this site.' ),
 			array( 'POST', '/ops/finance/items/{id}/remove', 'Disconnect an institution at Plaid; its accounts and transactions stay.' ),
 			array( 'POST', '/ops/finance/accounts/{id}', 'Nickname / hide an account.' ),
+			array( 'POST', '/ops/finance/rules', 'Category rule: description contains X → category / type; applied to uncategorized now and after each sync.' ),
 			array( 'POST', '/ops/finance/entities', 'Create / rename / archive an entity (business) that owns accounts.' ),
 			array( 'POST', '/ops/finance/accounts/{id}/purge', 'Remove an account and delete its transactions here (confirm: true); not imported again.' ),
 			array( 'POST', '/ops/finance/accounts/{id}/restore', 'Undo a purge; history is re-read.' ),
@@ -94,6 +95,7 @@ class AJCore_Finance_API {
 		$r( '/items/(?P<id>\d+)/remove', 'POST', 'item_remove' );
 		$r( '/accounts/(?P<id>\d+)', 'POST', 'account_update' );
 		$r( '/entities', 'POST', 'entity_save' );
+		$r( '/rules', 'POST', 'rule_save' );
 		$r( '/accounts/(?P<id>\d+)/purge', 'POST', 'account_purge' );
 		$r( '/accounts/(?P<id>\d+)/restore', 'POST', 'account_restore' );
 		$r( '/transactions', 'GET', 'transactions' );
@@ -148,6 +150,8 @@ class AJCore_Finance_API {
 				} ),
 				'items'       => $items,
 				'entities'    => AJCore_Finance_Store::entities( true ),
+				'rules'       => AJCore_Finance_Store::rules(),
+				'categories'  => array_values( array_unique( array_merge( AJCore_Finance_Store::DEFAULT_CATEGORIES, (array) $db->get_col( 'SELECT DISTINCT category FROM `' . AJCore_Finance_Store::t( 'transactions' ) . "` WHERE category <> '' ORDER BY category" ) ) ) ), // phpcs:ignore WordPress.DB.PreparedSQL
 				'runs'        => $runs,
 				'next_sync'   => $next ? gmdate( 'c', $next ) : null,
 				'webhook_url' => AJCore_Finance_Store::webhook_url(),
@@ -246,6 +250,40 @@ class AJCore_Finance_API {
 		$db->update( $tbl, $upd, array( 'id' => $id ) );
 		AJCore_Finance_Store::log_change( 0, 'account_update', array( 'account_id' => $id ) + $upd, 'ok', null );
 		return rest_ensure_response( array( 'account' => AJCore_Finance_Store::account_out( $db->get_row( $db->prepare( "SELECT * FROM `{$tbl}` WHERE id = %d", $id ), ARRAY_A ) ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+	}
+
+	/**
+	 * Category rule: add (match_text, category, kind), update (id + fields) or delete (id, delete: true).
+	 * A new or changed rule is applied to existing uncategorized transactions right away.
+	 */
+	public static function rule_save( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db = AJCore_Finance_Store::db();
+		$rt = AJCore_Finance_Store::t( 'rules' );
+		$in = self::body( $req );
+		$id = (int) ( $in['id'] ?? 0 );
+		if ( $id && ! empty( $in['delete'] ) ) {
+			$db->delete( $rt, array( 'id' => $id ) );
+			AJCore_Finance_Store::log_change( 0, 'rule_delete', array( 'rule_id' => $id ), 'ok', null );
+			return rest_ensure_response( array( 'rules' => AJCore_Finance_Store::rules(), 'applied' => 0 ) );
+		}
+		$row = array(
+			'match_text' => substr( trim( sanitize_text_field( (string) ( $in['match_text'] ?? '' ) ) ), 0, 191 ),
+			'category'   => substr( sanitize_text_field( (string) ( $in['category'] ?? '' ) ), 0, 128 ),
+			'kind'       => in_array( (string) ( $in['kind'] ?? '' ), AJCore_Finance_Store::KINDS, true ) ? (string) $in['kind'] : '',
+		);
+		if ( strlen( $row['match_text'] ) < 3 || ( '' === $row['category'] && '' === $row['kind'] ) ) {
+			return new WP_Error( 'fin_param', 'Enter at least 3 characters to match and a category (or type).', array( 'status' => 400 ) );
+		}
+		if ( $id ) {
+			$db->update( $rt, $row, array( 'id' => $id ) );
+		} else {
+			$db->insert( $rt, $row + array( 'created_by' => AJCore_Finance_Store::user_login(), 'created_at' => AJCore_Finance_Store::now() ) );
+			$id = (int) $db->insert_id;
+		}
+		$n = AJCore_Finance_Store::apply_rules( $id );
+		AJCore_Finance_Store::log_change( 0, 'rule_save', array( 'rule_id' => $id ) + $row, 'ok', array( 'applied' => $n ) );
+		return rest_ensure_response( array( 'rules' => AJCore_Finance_Store::rules(), 'applied' => $n ) );
 	}
 
 	/**

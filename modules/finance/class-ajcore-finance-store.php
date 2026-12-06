@@ -18,7 +18,7 @@ class AJCore_Finance_Store {
 
 	const OPTION        = 'ajcore_finance';
 	const SCHEMA_OPTION = 'ajcore_finance_schema';
-	const SCHEMA        = 4; // 2: accounts.institution (SimpleFIN). 3: our own txn category/memo/kind, accounts.excluded_at. 4: entities + accounts.entity_id
+	const SCHEMA        = 5; // 2: accounts.institution (SimpleFIN). 3: our own txn category/memo/kind, accounts.excluded_at. 4: entities + accounts.entity_id. 5: category rules
 
 	/**
 	 * Transaction kinds staff can set. Blank = automatic: money out is an expense, money in is income.
@@ -31,7 +31,7 @@ class AJCore_Finance_Store {
 		'Advertising', 'Auto & travel', 'Bank fees', 'Cleaning & maintenance', 'Commissions', 'Contractors', 'Insurance',
 		'Interest (mortgage / loan)', 'Legal & professional', 'Meals', 'Management fees', 'Office supplies', 'Payroll',
 		'Phone & internet', 'Rent paid', 'Repairs', 'Software & subscriptions', 'Supplies', 'Taxes & licenses',
-		'Utilities', 'Owner draw', 'Personal', 'Rent received', 'Other income', 'Other expense',
+		'Utilities', 'HOA dues', 'Owner draw', 'Personal', 'Rent received', 'Other income', 'Other expense',
 	);
 
 	public static function db() {
@@ -283,6 +283,14 @@ class AJCore_Finance_Store {
 				created_at DATETIME NOT NULL,
 				archived_at DATETIME NULL,
 				PRIMARY KEY (id)",
+			// "Description contains X → category Y" (entered in Settings → Finance or from a transaction; data, never code).
+			'rules'        => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+				match_text VARCHAR(191) NOT NULL,
+				category VARCHAR(128) NOT NULL DEFAULT '',
+				kind VARCHAR(16) NOT NULL DEFAULT '',
+				created_by VARCHAR(191) NOT NULL DEFAULT '',
+				created_at DATETIME NOT NULL,
+				PRIMARY KEY (id)",
 			'sync_runs'    => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 				item_id BIGINT UNSIGNED NOT NULL,
 				site VARCHAR(191) NOT NULL DEFAULT '',
@@ -377,6 +385,45 @@ class AJCore_Finance_Store {
 			$e['sort'] = (int) $e['sort'];
 			return $e;
 		}, $rows );
+	}
+
+	public static function rules() {
+		return array_map( static function ( $r ) {
+			$r['id'] = (int) $r['id'];
+			return $r;
+		}, (array) self::db()->get_results( 'SELECT * FROM `' . self::t( 'rules' ) . '` ORDER BY match_text', ARRAY_A ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+	}
+
+	/**
+	 * Apply category rules to uncategorized transactions (never overwrites a category staff set).
+	 * $rule_id limits it to one rule. Longer match texts win when several rules match.
+	 * Returns the number of transactions categorized.
+	 */
+	public static function apply_rules( $rule_id = 0 ) {
+		$db    = self::db();
+		$tt    = self::t( 'transactions' );
+		$rules = array_filter( self::rules(), static function ( $r ) use ( $rule_id ) {
+			return ! $rule_id || (int) $r['id'] === (int) $rule_id;
+		} );
+		usort( $rules, static function ( $a, $b ) {
+			return strlen( $b['match_text'] ) - strlen( $a['match_text'] );
+		} );
+		$n = 0;
+		foreach ( $rules as $r ) {
+			if ( '' === trim( $r['match_text'] ) || ( '' === $r['category'] && '' === $r['kind'] ) ) {
+				continue;
+			}
+			$like = '%' . $db->esc_like( trim( $r['match_text'] ) ) . '%';
+			$set  = array( "edited_at = COALESCE(edited_at, '" . esc_sql( self::now() ) . "')", "edited_by = IF(edited_by = '', 'rule', edited_by)" );
+			if ( '' !== $r['category'] ) {
+				$set[] = $db->prepare( 'category = %s', $r['category'] );
+			}
+			if ( '' !== $r['kind'] ) {
+				$set[] = $db->prepare( "kind = IF(kind = '', %s, kind)", $r['kind'] );
+			}
+			$n += (int) $db->query( "UPDATE `{$tt}` SET " . implode( ', ', $set ) . $db->prepare( " WHERE category = '' AND removed_at IS NULL AND ( name LIKE %s OR merchant LIKE %s )", $like, $like ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+		}
+		return $n;
 	}
 
 	/** Accounts removed by staff (Remove & purge): their transactions are not imported again. */

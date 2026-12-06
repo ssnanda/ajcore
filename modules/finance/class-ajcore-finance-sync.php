@@ -319,6 +319,9 @@ class AJCore_Finance_Sync {
 		}
 		$total  = $counts['added'] + $counts['modified'] + $counts['removed'];
 		$status = $errors ? ( $total ? 'partial' : 'failed' ) : 'ok';
+		if ( ! empty( $counts['added'] ) || ! empty( $counts['modified'] ) ) {
+			$counts['ruled'] = AJCore_Finance_Store::apply_rules(); // new rows get their rule category straight away
+		}
 		$db->update( $runs, array( 'finished_at' => AJCore_Finance_Store::now(), 'status' => $status, 'counts' => AJCore_Finance_Store::json( $counts + array( 'more' => $more ) ), 'errors' => $errors ? AJCore_Finance_Store::json( $errors ) : null ), array( 'id' => $run_id ) );
 		$upd = array( 'last_sync_at' => AJCore_Finance_Store::now(), 'lock_until' => null );
 		if ( 'failed' !== $status ) {

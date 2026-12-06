@@ -73,7 +73,7 @@ Later (from finance-banking.md, picked up as the 2026 taxes need them)
 - [x] 21. Our own category / memo / kind on transactions (`/transactions/update`, bulk); carried from pending to posted (Plaid)
 - [x] 22. Finance page: dashboard tiles, top expense categories, by-month bars; expenses only by default; debits red, credits blue
 - [x] 23. Transaction side panel with Save & next, "apply to similar", bulk category / type, CSV export
-- [ ] 24. Rules: auto-categorize by merchant / description (phase 4)
+- [x] 24. Category rules (schema 5, `aj_fin_rules`): description contains → category / type; applied on save and after each sync; never overwrite a staff category. Edited in Settings → Finance or from a transaction ("Always use this category…")
 - [ ] 25. Receipts / attachments on a transaction; split one transaction across categories
 - Two-way sync is not possible: Plaid and SimpleFIN are read-only; bank-side memos are not exposed either.
 
