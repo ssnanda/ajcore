@@ -2096,6 +2096,34 @@ class AJCore_REST_API {
 			return true;
 		} ) );
 
+		// A directly-created PaymentIntent is also synced by Stripe as its resulting Charge. They
+		// are one payment, not two. Keep the representation with the more useful description;
+		// prefer the Charge when both descriptions are equally useful because it owns the payment
+		// method and refund details. This is intentionally limited to an exact payment_intent_id
+		// match, so two same-day payments for the same amount are never collapsed by accident.
+		$direct_payment_by_pi = array();
+		$generic_direct_descs = array( 'one-time cart payment', 'payment', 'charge' );
+		foreach ( $transactions as $index => $tx ) {
+			$type = strtolower( isset( $tx['object_type'] ) ? (string) $tx['object_type'] : '' );
+			$pi   = isset( $tx['payment_intent_id'] ) ? (string) $tx['payment_intent_id'] : '';
+			if ( '' === $pi || ! in_array( $type, array( 'payment_intent', 'charge' ), true ) ) {
+				continue;
+			}
+			$desc  = strtolower( trim( isset( $tx['description'] ) ? (string) $tx['description'] : '' ) );
+			$score = ( '' !== $desc && ! in_array( $desc, $generic_direct_descs, true ) ? 2 : 0 ) + ( 'charge' === $type ? 1 : 0 );
+			if ( ! isset( $direct_payment_by_pi[ $pi ] ) || $score > $direct_payment_by_pi[ $pi ]['score'] ) {
+				$direct_payment_by_pi[ $pi ] = array( 'index' => $index, 'score' => $score );
+			}
+		}
+		$transactions = array_values( array_filter( $transactions, function( $tx, $index ) use ( $direct_payment_by_pi ) {
+			$type = strtolower( isset( $tx['object_type'] ) ? (string) $tx['object_type'] : '' );
+			$pi   = isset( $tx['payment_intent_id'] ) ? (string) $tx['payment_intent_id'] : '';
+			if ( '' === $pi || ! in_array( $type, array( 'payment_intent', 'charge' ), true ) ) {
+				return true;
+			}
+			return isset( $direct_payment_by_pi[ $pi ] ) && $direct_payment_by_pi[ $pi ]['index'] === $index;
+		}, ARRAY_FILTER_USE_BOTH ) );
+
 		// A checkout_session row is a receipt for a payment already represented by an invoice or
 		// payment_intent transaction — drop it when the object it links to survived the filtering above.
 		// Also drop sessions that were never completed (abandoned/expired carts): Stripe itself does
