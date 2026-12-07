@@ -68,6 +68,8 @@ class AJCore_Finance_API {
 			array( 'POST', '/ops/finance/accounts/{id}', 'Nickname / hide an account.' ),
 			array( 'POST', '/ops/finance/categories', 'Category list: add, rename (updates transactions and rules), set group, remove (move transactions to another category or uncategorized).' ),
 			array( 'POST', '/ops/finance/rules', 'Category rule: description contains X → category / type; applied to uncategorized now and after each sync. Edit moves rows it set; delete with undo clears them.' ),
+			array( 'POST', '/ops/finance/import/account', 'Create an account filled by statement imports (for banks/cards Plaid and SimpleFIN cannot reach).' ),
+			array( 'POST', '/ops/finance/import', 'Import statement rows (date, description, signed amount) into an imported account; re-imports skip rows already there.' ),
 			array( 'POST', '/ops/finance/rules/preview', 'Preview a rule: matches, uncategorized it would label, already categorized, rows it labelled, sample.' ),
 			array( 'POST', '/ops/finance/entities', 'Create / rename / archive an entity (business) that owns accounts.' ),
 			array( 'POST', '/ops/finance/accounts/{id}/purge', 'Remove an account and delete its transactions here (confirm: true); not imported again.' ),
@@ -99,6 +101,8 @@ class AJCore_Finance_API {
 		$r( '/entities', 'POST', 'entity_save' );
 		$r( '/rules', 'POST', 'rule_save' );
 		$r( '/rules/preview', 'POST', 'rule_preview' );
+		$r( '/import/account', 'POST', 'import_account' );
+		$r( '/import', 'POST', 'import_rows' );
 		$r( '/categories', 'POST', 'category_save' );
 		$r( '/accounts/(?P<id>\d+)/purge', 'POST', 'account_purge' );
 		$r( '/accounts/(?P<id>\d+)/restore', 'POST', 'account_restore' );
@@ -377,6 +381,117 @@ class AJCore_Finance_API {
 		$n = AJCore_Finance_Store::apply_rules( $id );
 		AJCore_Finance_Store::log_change( 0, 'rule_save', array( 'rule_id' => $id ) + $row, 'ok', array( 'applied' => $n, 'moved' => $moved ) );
 		return rest_ensure_response( array( 'rules' => AJCore_Finance_Store::rules(), 'applied' => $n, 'moved' => $moved ) );
+	}
+
+	// ── statement import (accounts Plaid / SimpleFIN cannot reach) ─────────────────
+
+	/**
+	 * Create an imported account: one "import" item (shows as its own card under Connections) + one account.
+	 * Body: name, institution, mask, type (credit|depository), entity_id. Never synced; filled by /import.
+	 */
+	public static function import_account( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db   = AJCore_Finance_Store::db();
+		$in   = self::body( $req );
+		$name = substr( sanitize_text_field( (string) ( $in['name'] ?? '' ) ), 0, 191 );
+		if ( '' === $name ) {
+			return new WP_Error( 'fin_param', 'Enter an account name.', array( 'status' => 400 ) );
+		}
+		$inst = substr( sanitize_text_field( (string) ( $in['institution'] ?? '' ) ), 0, 191 );
+		$type = in_array( (string) ( $in['type'] ?? '' ), array( 'credit', 'depository' ), true ) ? (string) $in['type'] : 'credit';
+		$now  = AJCore_Finance_Store::now();
+		$key  = 'import:' . wp_generate_uuid4();
+		$db->insert( AJCore_Finance_Store::t( 'items' ), array(
+			'provider'         => 'import',
+			'external_id'      => $key,
+			'env'              => 'live',
+			'institution_name' => '' !== $inst ? $inst : $name,
+			'owner_site'       => AJCore_Finance_Store::site(),
+			'status'           => 'ok',
+			'history_complete' => 1,
+			'created_by'       => AJCore_Finance_Store::user_login(),
+			'created_at'       => $now,
+		) );
+		$item_id = (int) $db->insert_id;
+		$db->insert( AJCore_Finance_Store::t( 'accounts' ), array(
+			'item_id'     => $item_id,
+			'provider'    => 'import',
+			'external_id' => $key,
+			'name'        => $name,
+			'institution' => $inst,
+			'mask'        => substr( preg_replace( '/\D/', '', (string) ( $in['mask'] ?? '' ) ), -4 ),
+			'type'        => $type,
+			'subtype'     => 'credit' === $type ? 'credit card' : 'checking',
+			'entity_id'   => max( 0, (int) ( $in['entity_id'] ?? 0 ) ),
+			'first_seen'  => $now,
+			'last_seen'   => $now,
+		) );
+		$acct_id = (int) $db->insert_id;
+		AJCore_Finance_Store::log_change( $item_id, 'import_account', array( 'name' => $name, 'type' => $type ), 'ok', array( 'account_id' => $acct_id ) );
+		return rest_ensure_response( array( 'account_id' => $acct_id, 'item_id' => $item_id ) );
+	}
+
+	/**
+	 * Import statement rows into an imported account. Body: account_id, rows[] { date: Y-m-d, description,
+	 * amount (signed: money out negative), ref (optional bank reference) }, balance (optional, current balance).
+	 * Each row's id is its bank reference, else date|description|amount plus its position among identical rows in
+	 * the file, so importing the same or an overlapping statement again skips what is already there.
+	 */
+	public static function import_rows( WP_REST_Request $req ) {
+		AJCore_Finance_Store::ensure_schema();
+		$db   = AJCore_Finance_Store::db();
+		$in   = self::body( $req );
+		$acct = $db->get_row( $db->prepare( 'SELECT * FROM `' . AJCore_Finance_Store::t( 'accounts' ) . '` WHERE id = %d', (int) ( $in['account_id'] ?? 0 ) ), ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		if ( ! $acct || 'import' !== $acct['provider'] ) {
+			return new WP_Error( 'fin_param', 'Pick an imported account (bank-linked accounts fill themselves).', array( 'status' => 400 ) );
+		}
+		$rows = array_values( (array) ( $in['rows'] ?? array() ) );
+		if ( ! $rows || count( $rows ) > 10000 ) {
+			return new WP_Error( 'fin_param', 'Send 1 to 10,000 rows.', array( 'status' => 400 ) );
+		}
+		$tt    = AJCore_Finance_Store::t( 'transactions' );
+		$now   = AJCore_Finance_Store::now();
+		$seen  = array();
+		$added = 0;
+		$dupes = 0;
+		$bad   = 0;
+		$min   = null;
+		$max   = null;
+		foreach ( $rows as $r ) {
+			$date = (string) ( $r['date'] ?? '' );
+			$desc = substr( trim( sanitize_text_field( (string) ( $r['description'] ?? '' ) ) ), 0, 255 );
+			$amt  = is_numeric( $r['amount'] ?? null ) ? round( (float) $r['amount'], 2 ) : null;
+			if ( ! preg_match( '/^\d{4}-\d{2}-\d{2}$/', $date ) || null === $amt || '' === $desc ) {
+				++$bad;
+				continue;
+			}
+			$ref = trim( (string) ( $r['ref'] ?? '' ) );
+			if ( '' !== $ref ) {
+				$id = sha1( 'ref|' . $ref );
+			} else {
+				$base          = $date . '|' . strtolower( $desc ) . '|' . number_format( $amt, 2, '.', '' );
+				$seen[ $base ] = ( $seen[ $base ] ?? 0 ) + 1;
+				$id            = sha1( $base . '|' . $seen[ $base ] );
+			}
+			$n = (int) $db->query( $db->prepare(
+				"INSERT IGNORE INTO `{$tt}` (account_id, item_id, source, external_id, posted_date, amount, provider_amount, currency, name, hash, first_seen, updated_at) VALUES (%d, %d, 'import', %s, %s, %f, %f, %s, %s, %s, %s, %s)", // phpcs:ignore WordPress.DB.PreparedSQL
+				(int) $acct['id'], (int) $acct['item_id'], 'imp:' . (int) $acct['id'] . ':' . $id, $date, $amt, $amt, $acct['currency'] ? $acct['currency'] : 'USD', $desc, $id, $now, $now
+			) );
+			$n ? ++$added : ++$dupes;
+			$min = null === $min || $date < $min ? $date : $min;
+			$max = null === $max || $date > $max ? $date : $max;
+		}
+		$upd = array( 'last_seen' => $now );
+		if ( isset( $in['balance'] ) && is_numeric( $in['balance'] ) ) {
+			$upd['balance_current'] = round( (float) $in['balance'], 2 );
+			$upd['balance_at']      = $now;
+		}
+		$db->update( AJCore_Finance_Store::t( 'accounts' ), $upd, array( 'id' => (int) $acct['id'] ) );
+		$db->update( AJCore_Finance_Store::t( 'items' ), array( 'last_sync_at' => $now, 'last_success_at' => $now ), array( 'id' => (int) $acct['item_id'] ) );
+		$ruled = $added ? AJCore_Finance_Store::apply_rules() : 0;
+		$res   = array( 'added' => $added, 'duplicates' => $dupes, 'invalid' => $bad, 'ruled' => $ruled, 'from' => $min, 'to' => $max );
+		AJCore_Finance_Store::log_change( (int) $acct['item_id'], 'import_rows', array( 'account_id' => (int) $acct['id'], 'rows' => count( $rows ) ), 'ok', $res );
+		return rest_ensure_response( $res );
 	}
 
 	/**

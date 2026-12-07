@@ -82,3 +82,4 @@ Later (from finance-banking.md, picked up as the 2026 taxes need them)
 - [x] 26. Entities (businesses) entered in Settings → Finance, stored in `aj_fin_entities` (shared portal DB; names are data, never code). EIN last 4 only.
 - [x] 27. `accounts.entity_id`; Finance page entity filter, "By entity" totals, entity column.
 - [ ] 28. Expense report per entity and period (category totals, Schedule E layout, CSV/PDF).
+- [x] 29. Statement import for accounts Plaid / SimpleFIN cannot reach (e.g. store-brand commercial cards): provider `import` item + account, browser-side .xlsx/.csv reader with column matching and preview, re-imports skip existing rows (bank reference, else date|description|amount + position among identical rows). Never synced. Untested.

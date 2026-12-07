@@ -71,6 +71,9 @@ class AJCore_Finance_Sync {
 	public static function run_all( $trigger ) {
 		$out = array();
 		foreach ( self::own_items() as $i ) {
+			if ( 'import' === $i['provider'] ) {
+				continue; // statement imports: no bank to call
+			}
 			// SimpleFIN: about 24 requests a day, so the hourly job only picks it up every 6 hours.
 			if ( 'simplefin' === $i['provider'] && 'cron' === $trigger && '' !== AJCore_Finance_SimpleFIN::wait_reason( $i, 'cron' ) ) {
 				continue;
@@ -283,6 +286,9 @@ class AJCore_Finance_Sync {
 		}
 		if ( ! AJCore_Finance_Store::is_owner( $item ) ) {
 			return new WP_Error( 'fin_owner', 'This institution syncs on ' . $item['owner_site'] . '.' );
+		}
+		if ( 'import' === $item['provider'] ) {
+			return new WP_Error( 'fin_import', 'This account is filled from statement imports (Finance → Import statement), not synced.' );
 		}
 		if ( 'simplefin' === $item['provider'] ) {
 			$wait = AJCore_Finance_SimpleFIN::wait_reason( $item, $trigger );
