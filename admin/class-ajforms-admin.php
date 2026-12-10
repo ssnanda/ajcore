@@ -12905,9 +12905,18 @@ class AJForms_Admin {
 				false
 			);
 
-			wp_clear_scheduled_hook( 'ajcore_portal_stripe_sync' );
-			if ( ! empty( $_POST['sync_enabled'] ) ) {
-				wp_schedule_event( time() + 10 * MINUTE_IN_SECONDS, $frequency, 'ajcore_portal_stripe_sync' );
+			// Settings autosave on every change, so only reschedule when the schedule itself changed;
+			// otherwise editing "Keep days" would push the next run back each time.
+			$enabled_now = ! empty( $_POST['sync_enabled'] );
+			if ( $enabled_now !== $current_sync_settings['enabled'] || $frequency !== $current_sync_settings['frequency'] || ( $enabled_now && ! wp_next_scheduled( 'ajcore_portal_stripe_sync' ) ) ) {
+				wp_clear_scheduled_hook( 'ajcore_portal_stripe_sync' );
+				if ( $enabled_now ) {
+					wp_schedule_event( time() + 10 * MINUTE_IN_SECONDS, $frequency, 'ajcore_portal_stripe_sync' );
+				}
+			}
+
+			if ( ! empty( $_POST['ajcore_autosave'] ) ) {
+				wp_send_json_success( array( 'next' => $this->get_portal_sync_next_run_label() ) );
 			}
 
 			wp_safe_redirect( add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync', 'portal-sync-settings' => 'saved' ), admin_url( 'admin.php' ) ) );
@@ -25428,7 +25437,6 @@ class AJForms_Admin {
 				<?php if ( $sync_owner ) : ?>
 					<a class="button button-primary" href="<?php echo esc_url( $sync_url ); ?>"><?php esc_html_e( 'Run Sync Now', 'ajforms' ); ?></a>
 				<?php endif; ?>
-				<button type="submit" class="button" form="ajcore-sync-settings-form"><?php esc_html_e( 'Save Settings', 'ajforms' ); ?></button>
 				<button type="submit" class="button" style="margin-left:auto;background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Removes "nothing changed" entries and anything older than the keep days. Keeps recent changes and failures. Also runs daily after a sync.', 'ajforms' ); ?>"><?php esc_html_e( 'Clean Up Sync Log', 'ajforms' ); ?></button>
 				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete the entire sync log, including recent changes and failures? Customer, billing and Stripe data are not affected.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Delete Entire Sync Log', 'ajforms' ); ?></button>
 			</div>
@@ -25482,7 +25490,7 @@ class AJForms_Admin {
 					<?php foreach ( $jobs as $job_key => $job_label ) : ?>
 						<label><input type="checkbox" name="sync_jobs[]" value="<?php echo esc_attr( $job_key ); ?>" <?php checked( in_array( $job_key, $settings['jobs'], true ) ); ?>> <?php echo esc_html( $job_label ); ?></label>
 					<?php endforeach; ?>
-					<span class="description" style="margin-left:auto;"><?php echo esc_html( sprintf( __( 'Next: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) . ( $last_run ? ' · ' . sprintf( __( 'Last: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) : '' ) ); ?></span>
+					<span class="description" style="margin-left:auto;"><span id="ajcore-sync-autosave-status" style="color:#15803d;font-weight:600;margin-right:8px;"></span><span id="ajcore-sync-next-run"><?php echo esc_html( sprintf( __( 'Next: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) ); ?></span><?php echo esc_html( $last_run ? ' · ' . sprintf( __( 'Last: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) : '' ); ?></span>
 				</div>
 				<div style="display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;margin:8px 0 0;padding:8px 12px;border:1px solid #dbe7f3;border-radius:10px;background:#f8fafc;">
 					<?php // Detail rows live in the shared portal DB and count toward its hosting quota (see purge_portal_sync_history()). ?>
@@ -25495,6 +25503,42 @@ class AJForms_Admin {
 					<span class="description" style="margin-left:auto;"><?php echo esc_html( sprintf( __( '~%1$s rows · ~%2$s MB', 'ajforms' ), number_format_i18n( $sync_storage['rows'] ), number_format_i18n( $sync_storage['mb'] ) ) ); ?></span>
 				</div>
 			</form>
+			<script>
+			( function () {
+				// Autosave: every change posts the whole form in the background (no Save button).
+				var form = document.getElementById( 'ajcore-sync-settings-form' );
+				var status = document.getElementById( 'ajcore-sync-autosave-status' );
+				var next = document.getElementById( 'ajcore-sync-next-run' );
+				if ( ! form || ! window.fetch ) { return; }
+				var timer = null;
+				function save() {
+					var data = new FormData( form );
+					data.append( 'ajcore_autosave', '1' );
+					status.style.color = '#64748b';
+					status.textContent = '<?php echo esc_js( __( 'Saving…', 'ajforms' ) ); ?>';
+					fetch( window.location.href, { method: 'POST', body: data, credentials: 'same-origin' } )
+						.then( function ( r ) { return r.json(); } )
+						.then( function ( j ) {
+							if ( ! j || ! j.success ) { throw new Error(); }
+							status.style.color = '#15803d';
+							status.textContent = '<?php echo esc_js( __( 'Saved', 'ajforms' ) ); ?>';
+							if ( j.data && j.data.next ) { next.textContent = '<?php echo esc_js( __( 'Next:', 'ajforms' ) ); ?> ' + j.data.next; }
+							setTimeout( function () { status.textContent = ''; }, 2000 );
+						} )
+						.catch( function () {
+							status.style.color = '#b91c1c';
+							status.textContent = '<?php echo esc_js( __( 'Not saved, reload and retry', 'ajforms' ) ); ?>';
+						} );
+				}
+				form.addEventListener( 'change', function () { clearTimeout( timer ); save(); } );
+				form.addEventListener( 'input', function ( e ) {
+					if ( 'number' !== e.target.type ) { return; }
+					clearTimeout( timer );
+					timer = setTimeout( save, 800 );
+				} );
+				form.addEventListener( 'submit', function ( e ) { e.preventDefault(); clearTimeout( timer ); save(); } );
+			} )();
+			</script>
 
 			<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:10px;">
 				<?php foreach ( $sync_stat_groups as $stat_group ) : ?>
