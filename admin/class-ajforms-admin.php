@@ -2031,6 +2031,18 @@ class AJForms_Admin {
 			return;
 		}
 
+		// "Changes & failures" detail level (default): every sync re-touches every Stripe record, so
+		// logging unchanged/skipped rows with full Stripe JSON grew this shared table past the host's
+		// 3 GB DB quota (2026-12-10). Keep only real changes, and raw JSON only where it helps debug.
+		if ( 'all' !== $this->get_portal_sync_settings()['log_detail'] ) {
+			if ( in_array( sanitize_key( (string) $action ), $this->get_portal_sync_unchanged_actions(), true ) ) {
+				return;
+			}
+			if ( ! in_array( sanitize_key( (string) $status ), array( 'failed', 'error' ), true ) && 'inserted' !== $action ) {
+				$raw_data = array();
+			}
+		}
+
 		$wpdb = $this->get_pdb();
 
 		$wpdb->insert(
@@ -3635,10 +3647,122 @@ class AJForms_Admin {
 		}
 
 		return array(
-			'enabled'   => ! empty( $settings['enabled'] ),
-			'frequency' => $frequency,
-			'jobs'      => $selected,
+			'enabled'            => ! empty( $settings['enabled'] ),
+			'frequency'          => $frequency,
+			'jobs'               => $selected,
+			'log_detail'         => ( isset( $settings['log_detail'] ) && 'all' === $settings['log_detail'] ) ? 'all' : 'changes',
+			'log_retention_days' => isset( $settings['log_retention_days'] ) ? absint( $settings['log_retention_days'] ) : 30,
 		);
+	}
+
+	/** Sync-detail actions that only say "record re-read, nothing changed"; skipped at the default detail level. */
+	private function get_portal_sync_unchanged_actions() {
+		return array( 'updated', 'preserved', 'skipped', 'duplicate_ignored' );
+	}
+
+	/**
+	 * Deletes sync-history detail rows in batches until done or the time budget runs out, then
+	 * rebuilds the table so the host's on-disk size (what Hostinger meters) actually shrinks.
+	 *
+	 * @param string $mode 'old' (older than retention days), 'unchanged' (noise rows) or 'all' (TRUNCATE).
+	 * @return array{deleted:int,remaining:bool,optimized:bool}|WP_Error
+	 */
+	private function purge_portal_sync_history( $mode, $days = null, $time_budget = 20 ) {
+		$pdb   = $this->get_pdb();
+		$items = $this->get_portal_sync_log_items_table();
+		$logs  = $this->get_portal_sync_logs_table();
+		if ( $pdb->get_var( $pdb->prepare( 'SHOW TABLES LIKE %s', $items ) ) !== $items ) {
+			return new WP_Error( 'sync_log_items_missing', __( 'Sync history table not found.', 'ajforms' ) );
+		}
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 300 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+		}
+
+		$result = array( 'deleted' => 0, 'remaining' => false, 'optimized' => false );
+
+		if ( 'all' === $mode ) {
+			$result['deleted'] = absint( $pdb->get_var( "SELECT COUNT(*) FROM `{$items}`" ) );
+			if ( false === $pdb->query( "TRUNCATE TABLE `{$items}`" ) ) {
+				return new WP_Error( 'sync_log_truncate_failed', $pdb->last_error ? $pdb->last_error : __( 'TRUNCATE failed.', 'ajforms' ) );
+			}
+			$result['optimized'] = true; // TRUNCATE recreates the table file.
+			return $result;
+		}
+
+		if ( 'old' === $mode ) {
+			$days = null === $days ? $this->get_portal_sync_settings()['log_retention_days'] : absint( $days );
+			if ( $days < 1 ) {
+				return $result;
+			}
+			$cutoff = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - ( $days * DAY_IN_SECONDS ) );
+			// created_at is unindexed, but PK order is oldest-first so each batch finds matches at once.
+			$sql = $pdb->prepare( "DELETE FROM `{$items}` WHERE created_at < %s ORDER BY id ASC LIMIT 20000", $cutoff );
+		} elseif ( 'unchanged' === $mode ) {
+			$actions = $this->get_portal_sync_unchanged_actions();
+			$sql     = $pdb->prepare( "DELETE FROM `{$items}` WHERE action IN (" . implode( ',', array_fill( 0, count( $actions ), '%s' ) ) . ') LIMIT 20000', $actions );
+		} else {
+			return new WP_Error( 'sync_log_purge_mode', __( 'Unknown purge mode.', 'ajforms' ) );
+		}
+
+		$started = microtime( true );
+		do {
+			$affected = $pdb->query( $sql );
+			if ( false === $affected ) {
+				return new WP_Error( 'sync_log_purge_failed', $pdb->last_error ? $pdb->last_error : __( 'Delete failed.', 'ajforms' ) );
+			}
+			$result['deleted'] += absint( $affected );
+		} while ( $affected >= 20000 && ( microtime( true ) - $started ) < $time_budget );
+
+		$result['remaining'] = $affected >= 20000;
+
+		if ( 'old' === $mode ) {
+			$pdb->query( $pdb->prepare( "DELETE FROM `{$logs}` WHERE started_at < %s AND status <> 'started'", $cutoff ) );
+		}
+
+		// Rebuild only once the delete finished; rebuilding a still-huge table could outrun the request.
+		if ( ! $result['remaining'] && $result['deleted'] > 0 ) {
+			$result['optimized'] = false !== $pdb->query( "OPTIMIZE TABLE `{$items}`" );
+		}
+
+		return $result;
+	}
+
+	/** Daily retention purge, run after a sync finishes. */
+	private function maybe_purge_portal_sync_history() {
+		$settings = $this->get_portal_sync_settings();
+		if ( $settings['log_retention_days'] < 1 ) {
+			return;
+		}
+		$last_run = absint( get_option( 'ajcore_portal_sync_history_last_purge', 0 ) );
+		if ( $last_run > ( time() - DAY_IN_SECONDS ) ) {
+			return;
+		}
+		update_option( 'ajcore_portal_sync_history_last_purge', time(), false );
+		$this->purge_portal_sync_history( 'old', $settings['log_retention_days'] );
+		if ( 'all' !== $settings['log_detail'] ) {
+			$this->purge_portal_sync_history( 'unchanged' );
+		}
+	}
+
+	/** Rows and approximate size of the sync-history tables (information_schema estimates). */
+	private function get_portal_sync_history_storage() {
+		$pdb    = $this->get_pdb();
+		$tables = array( $this->get_portal_sync_log_items_table(), $this->get_portal_sync_logs_table() );
+		$out    = array( 'rows' => 0, 'mb' => 0.0 );
+		$schema = ! empty( $pdb->dbname ) ? (string) $pdb->dbname : DB_NAME;
+		$rows   = $pdb->get_results(
+			$pdb->prepare(
+				'SELECT table_rows, data_length + index_length + data_free AS bytes FROM information_schema.tables WHERE table_schema = %s AND table_name IN (%s, %s)',
+				$schema,
+				$tables[0],
+				$tables[1]
+			)
+		);
+		foreach ( (array) $rows as $row ) {
+			$out['rows'] += absint( $row->table_rows );
+			$out['mb']   += (float) $row->bytes / 1048576;
+		}
+		return $out;
 	}
 
 	private function get_portal_sync_frequency_labels() {
@@ -4792,6 +4916,8 @@ class AJForms_Admin {
 			$this->portal_sync_current_run_key = '';
 			$this->portal_sync_current_job     = '';
 		}
+
+		$this->maybe_purge_portal_sync_history();
 
 		if ( ! empty( $errors ) ) {
 			return new WP_Error( 'portal_sync_failed', implode( ' | ', $errors ) );
@@ -12746,6 +12872,33 @@ class AJForms_Admin {
 			exit;
 		}
 
+		if ( isset( $_POST['ajcore_sync_storage_nonce'], $_POST['ajcore_sync_storage_action'] ) ) {
+			check_admin_referer( 'ajcore_sync_storage', 'ajcore_sync_storage_nonce' );
+			$storage_action = sanitize_key( wp_unslash( $_POST['ajcore_sync_storage_action'] ) );
+			$args           = array( 'page' => 'ajforms-settings', 'section' => 'sync' );
+
+			if ( 'save' === $storage_action ) {
+				$raw = get_option( 'ajcore_portal_sync_settings', array() );
+				$raw = is_array( $raw ) ? $raw : array();
+				$raw['log_detail']         = ( isset( $_POST['sync_log_detail'] ) && 'all' === sanitize_key( wp_unslash( $_POST['sync_log_detail'] ) ) ) ? 'all' : 'changes';
+				$raw['log_retention_days'] = isset( $_POST['sync_log_retention_days'] ) ? absint( wp_unslash( $_POST['sync_log_retention_days'] ) ) : 30;
+				update_option( 'ajcore_portal_sync_settings', $raw, false );
+				$args['sync-storage'] = 'saved';
+			} elseif ( in_array( $storage_action, array( 'old', 'unchanged', 'all' ), true ) ) {
+				$purge = $this->purge_portal_sync_history( $storage_action );
+				if ( is_wp_error( $purge ) ) {
+					$args['portal-error'] = rawurlencode( $purge->get_error_message() );
+				} else {
+					$args['sync-storage']           = $purge['remaining'] ? 'partial' : 'purged';
+					$args['sync-storage-deleted']   = $purge['deleted'];
+					$args['sync-storage-optimized'] = $purge['optimized'] ? 1 : 0;
+				}
+			}
+
+			wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+			exit;
+		}
+
 		if ( isset( $_POST['ajcore_portal_sync_settings_nonce'] ) ) {
 			check_admin_referer( 'ajcore_save_portal_sync_settings', 'ajcore_portal_sync_settings_nonce' );
 			$jobs = isset( $_POST['sync_jobs'] ) && is_array( $_POST['sync_jobs'] ) ? array_map( 'sanitize_key', wp_unslash( $_POST['sync_jobs'] ) ) : array();
@@ -12761,12 +12914,15 @@ class AJForms_Admin {
 				$frequency = 'daily';
 			}
 
+			$current_sync_settings = $this->get_portal_sync_settings();
 			update_option(
 				'ajcore_portal_sync_settings',
 				array(
-					'enabled'   => ! empty( $_POST['sync_enabled'] ) ? 1 : 0,
-					'frequency' => $frequency,
-					'jobs'      => $jobs,
+					'enabled'            => ! empty( $_POST['sync_enabled'] ) ? 1 : 0,
+					'frequency'          => $frequency,
+					'jobs'               => $jobs,
+					'log_detail'         => $current_sync_settings['log_detail'],
+					'log_retention_days' => $current_sync_settings['log_retention_days'],
 				),
 				false
 			);
@@ -25327,6 +25483,53 @@ class AJForms_Admin {
 					<?php endforeach; ?>
 				</div>
 			<?php endif; ?>
+		</div>
+
+		<?php
+		$sync_storage   = $this->get_portal_sync_history_storage();
+		$sync_last_auto = absint( get_option( 'ajcore_portal_sync_history_last_purge', 0 ) );
+		$sync_notice    = isset( $_GET['sync-storage'] ) ? sanitize_key( wp_unslash( $_GET['sync-storage'] ) ) : '';
+		?>
+		<div class="ajforms-settings-card" id="ajcore-sync-storage">
+			<div class="ajcore-section-head"><div><h3 style="margin:0;"><?php esc_html_e( 'Sync History Storage', 'ajforms' ); ?></h3></div><span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '~%1$s rows · ~%2$s MB', 'ajforms' ), number_format_i18n( $sync_storage['rows'] ), number_format_i18n( $sync_storage['mb'] ) ) ); ?></span></div>
+			<?php if ( 'saved' === $sync_notice ) : ?>
+				<div class="notice notice-success inline"><p><?php esc_html_e( 'Saved.', 'ajforms' ); ?></p></div>
+			<?php elseif ( 'purged' === $sync_notice || 'partial' === $sync_notice ) : ?>
+				<div class="notice <?php echo 'partial' === $sync_notice ? 'notice-warning' : 'notice-success'; ?> inline"><p>
+					<?php
+					echo esc_html( sprintf( __( 'Deleted %s rows.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) ) );
+					echo ' ';
+					if ( 'partial' === $sync_notice ) {
+						esc_html_e( 'More remain: click again (or Clear all).', 'ajforms' );
+					} elseif ( ! empty( $_GET['sync-storage-optimized'] ) ) {
+						esc_html_e( 'Table file rebuilt.', 'ajforms' );
+					}
+					?>
+				</p></div>
+			<?php endif; ?>
+			<form method="post" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin:8px 0 10px;">
+				<?php wp_nonce_field( 'ajcore_sync_storage', 'ajcore_sync_storage_nonce' ); ?>
+				<label><?php esc_html_e( 'Detail level', 'ajforms' ); ?><br>
+					<select name="sync_log_detail">
+						<option value="changes" <?php selected( $settings['log_detail'], 'changes' ); ?>><?php esc_html_e( 'Changes & failures', 'ajforms' ); ?></option>
+						<option value="all" <?php selected( $settings['log_detail'], 'all' ); ?>><?php esc_html_e( 'Everything (large)', 'ajforms' ); ?></option>
+					</select>
+				</label>
+				<label><?php esc_html_e( 'Keep days', 'ajforms' ); ?><br>
+					<input type="number" name="sync_log_retention_days" min="0" step="1" value="<?php echo esc_attr( $settings['log_retention_days'] ); ?>" style="width:90px;">
+				</label>
+				<button type="submit" class="button" name="ajcore_sync_storage_action" value="save"><?php esc_html_e( 'Save', 'ajforms' ); ?></button>
+				<span class="description"><?php echo esc_html( $sync_last_auto ? sprintf( __( 'Auto purge: daily after sync, last %s. 0 days = off.', 'ajforms' ), wp_date( 'Y-m-d H:i', $sync_last_auto ) ) : __( 'Auto purge: daily after sync. 0 days = off.', 'ajforms' ) ); ?></span>
+			</form>
+			<form method="post" style="display:flex;gap:8px;flex-wrap:wrap;margin:0;">
+				<?php wp_nonce_field( 'ajcore_sync_storage', 'ajcore_sync_storage_nonce' ); ?>
+				<button type="submit" class="button" name="ajcore_sync_storage_action" value="old"><?php esc_html_e( 'Purge Older Than Keep Days', 'ajforms' ); ?></button>
+				<button type="submit" class="button" name="ajcore_sync_storage_action" value="unchanged"><?php esc_html_e( 'Remove Unchanged Rows', 'ajforms' ); ?></button>
+				<button type="submit" class="button button-link-delete" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete ALL sync history detail rows? Sync run summaries are kept.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Clear All Detail Rows', 'ajforms' ); ?></button>
+			</form>
+			<details style="margin-top:8px;"><summary class="description"><?php esc_html_e( 'About', 'ajforms' ); ?></summary>
+				<p class="description"><?php esc_html_e( 'Detail rows live in the shared portal DB and count toward its hosting quota. "Unchanged" = updated/preserved/skipped/duplicate rows that every sync re-writes. Purges delete in batches, then OPTIMIZE TABLE so the on-disk size shrinks. Sizes here are MySQL estimates; the host may report more.', 'ajforms' ); ?></p>
+			</details>
 		</div>
 
 		<div class="ajforms-settings-card">
