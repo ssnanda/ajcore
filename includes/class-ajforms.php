@@ -18,6 +18,7 @@ class AJForms {
 		$this->define_rest_hooks();
 		add_filter( 'cron_schedules', array( $this, 'add_ajcore_cron_schedules' ) );
 		add_action( 'init', array( $this, 'schedule_recurring_events' ) );
+		add_action( 'wp_loaded', array( $this, 'clear_orphaned_plugin_cron_jobs' ) );
 		// Extensions ask who the logged-in portal customer is the same way the portal pages do.
 		add_filter( 'ajcore_current_portal_customer_id', array( $this, 'filter_current_portal_customer_id' ) );
 	}
@@ -120,6 +121,34 @@ class AJForms {
 		);
 
 		return $schedules;
+	}
+
+	/**
+	 * Cron jobs left behind by uninstalled plugins/themes (they fire and do nothing). Cleared only when
+	 * nothing on this site handles them, checked at wp_loaded once every plugin has attached its
+	 * handlers, so a site that still runs one of these plugins keeps its job.
+	 */
+	public function clear_orphaned_plugin_cron_jobs() {
+		$hooks = array(
+			// LifterLMS
+			'llms_delete_expired_session_data',
+			'llms_backup_logs',
+			'llms_cleanup_tmp',
+			'llms_helper_check_license_keys',
+			// Profile Builder
+			'wppb_review_check',
+			'cozmos_wppb_plugin_optin_sync',
+			// Astra theme
+			'run_weekly_partner_astra',
+			'astra_delete_docs_folder',
+			// Fluent Forms
+			'fluentform_do_email_report_scheduled_tasks',
+		);
+		foreach ( $hooks as $hook ) {
+			if ( ! has_action( $hook ) && wp_next_scheduled( $hook ) ) {
+				wp_clear_scheduled_hook( $hook );
+			}
+		}
 	}
 
 	public function schedule_recurring_events() {
