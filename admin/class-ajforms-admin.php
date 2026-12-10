@@ -25771,7 +25771,7 @@ class AJForms_Admin {
 				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · %5$d no handler · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ), $orphans ) ); ?><?php if ( $since ) : ?> · <?php echo esc_html( sprintf( __( 'runs tracked since %s', 'ajforms' ), wp_date( 'M j, g:i a', $since ) ) ); ?><?php endif; ?>
 <span id="ajcore-cron-shown" style="font-weight:600;"></span><?php if ( $running_now ) : ?> · <strong style="color:#1e40af;"><?php echo esc_html( sprintf( _n( '%d running now', '%d running now', $running_now, 'ajforms' ), $running_now ) ); ?></strong><?php endif; ?></span>
 			</div>
-			<style>#ajcore-cron-table thead th{vertical-align:top;}#ajcore-cron-table thead select,#ajcore-cron-table thead input{display:block;width:100%;max-width:220px;margin-top:4px;font-size:12px;font-weight:400;min-height:26px;}</style>
+			<style>#ajcore-cron-table thead th{vertical-align:top;}#ajcore-cron-table thead select,#ajcore-cron-table thead input{display:block;width:100%;min-width:70px;max-width:160px;margin-top:4px;font-size:12px;font-weight:400;min-height:26px;padding:0 20px 0 6px;}#ajcore-cron-table td{font-size:12.5px;}#ajcore-cron-table code{font-size:11.5px;}</style>
 			<table id="ajcore-cron-table" class="widefat striped" style="margin-top:10px;">
 				<thead><tr>
 					<th><?php esc_html_e( 'Job', 'ajforms' ); ?><input type="search" data-filter="hook" placeholder="<?php esc_attr_e( 'Search…', 'ajforms' ); ?>"></th>
@@ -25808,10 +25808,10 @@ class AJForms_Admin {
 						<tr data-freq="<?php echo esc_attr( $row['freq'] ); ?>" data-from="<?php echo esc_attr( $row['owner'] ); ?>" data-hook="<?php echo esc_attr( $row['hook'] ); ?>" data-ran="<?php echo empty( $run['start'] ) ? '0' : '1'; ?>" data-status="<?php echo esc_attr( trim( $row['status'] . ( $row['problem'] ? ' problem' : '' ) . ( $row['orphan'] ? ' orphan' : '' ) ) ); ?>" data-sched="<?php echo esc_attr( ! $row['next'] ? 'none' : ( $late ? 'overdue' : ( $row['next'] - $now <= HOUR_IN_SECONDS ? 'hour' : 'later' ) ) ); ?>" <?php echo 'running' === $row['status'] ? 'style="background:#eff6ff;"' : ''; ?>>
 							<td><code><?php echo esc_html( $row['hook'] ); ?></code><?php if ( $row['orphan'] ) : ?> <span class="ajcore-status-pill off" style="background:#fee2e2;color:#b91c1c;" title="<?php esc_attr_e( 'Nothing on this site handles this job: it fires but does nothing. Usually left behind by a removed or renamed plugin. (A few plugins only attach their handler during cron runs.)', 'ajforms' ); ?>"><?php esc_html_e( 'No handler', 'ajforms' ); ?></span><?php endif; ?></td>
 							<td><?php echo esc_html( $row['owner'] ); ?></td>
-							<td style="white-space:nowrap;">
+							<td>
 								<?php if ( ! empty( $run['start'] ) ) : ?>
-									<?php echo esc_html( wp_date( 'M j, g:i a', (int) $run['start'] ) ); ?>
-									<span class="description">(<?php echo esc_html( sprintf( __( '%s ago', 'ajforms' ), human_time_diff( (int) $run['start'], $now ) ) ); ?><?php if ( isset( $run['secs'] ) && 'running' !== $run['status'] ) : ?> · <?php echo esc_html( $run['secs'] < 1 ? '<1s' : ( $run['secs'] < 60 ? round( $run['secs'] ) . 's' : human_time_diff( 0, (int) $run['secs'] ) ) ); ?><?php endif; ?>)</span>
+									<span style="white-space:nowrap;"><?php echo esc_html( wp_date( 'M j, g:i a', (int) $run['start'] ) ); ?></span>
+									<br><span class="description" style="font-size:11.5px;">(<?php echo esc_html( sprintf( __( '%s ago', 'ajforms' ), human_time_diff( (int) $run['start'], $now ) ) ); ?><?php if ( isset( $run['secs'] ) && 'running' !== $run['status'] ) : ?> · <?php echo esc_html( $run['secs'] < 1 ? '<1s' : ( $run['secs'] < 60 ? round( $run['secs'] ) . 's' : human_time_diff( 0, (int) $run['secs'] ) ) ); ?><?php endif; ?>)</span>
 								<?php else : ?>
 									<span class="description">—</span>
 								<?php endif; ?>
@@ -25822,10 +25822,10 @@ class AJForms_Admin {
 									<?php if ( ! empty( $run['error'] ) ) : ?><div class="description" style="color:#b91c1c;font-size:11px;"><?php echo esc_html( mb_strimwidth( $run['error'], 0, 90, '…' ) ); ?></div><?php endif; ?>
 								<?php endif; ?>
 							</td>
-							<td style="white-space:nowrap;<?php echo $late ? 'color:#b91c1c;font-weight:600;' : ''; ?>">
+							<td style="<?php echo $late ? 'color:#b91c1c;font-weight:600;' : ''; ?>">
 								<?php if ( $row['next'] ) : ?>
-									<?php echo esc_html( wp_date( 'M j, g:i a', $row['next'] ) ); ?>
-									<span class="description">(<?php echo esc_html( $late ? sprintf( __( '%s overdue', 'ajforms' ), human_time_diff( $row['next'], $now ) ) : sprintf( __( 'in %s', 'ajforms' ), human_time_diff( $now, $row['next'] ) ) ); ?>)</span>
+									<span style="white-space:nowrap;"><?php echo esc_html( wp_date( 'M j, g:i a', $row['next'] ) ); ?></span>
+									<br><span class="description" style="font-size:11.5px;">(<?php echo esc_html( $late ? sprintf( __( '%s overdue', 'ajforms' ), human_time_diff( $row['next'], $now ) ) : sprintf( __( 'in %s', 'ajforms' ), human_time_diff( $now, $row['next'] ) ) ); ?>)</span>
 								<?php else : ?>
 									<span class="description"><?php esc_html_e( 'Not scheduled', 'ajforms' ); ?></span>
 								<?php endif; ?>
@@ -32480,12 +32480,12 @@ class AJForms_Admin {
 		$live_chat_enabled     = ! function_exists( 'ajcore_is_site_feature_enabled' ) || ajcore_is_site_feature_enabled( 'live_chat' );
 		$sections = array(
 			'general'      => array(
-				'label' => __( 'General Settings', 'ajforms' ),
+				'label' => __( 'General Settings', 'ajforms' ), 'short' => __( 'General', 'ajforms' ),
 				'icon'  => 'admin-generic',
 				'group' => __( 'General', 'ajforms' ),
 			),
 			'spam'         => array(
-				'label' => __( 'Spam Protection', 'ajforms' ),
+				'label' => __( 'Spam Protection', 'ajforms' ), 'short' => __( 'Spam', 'ajforms' ),
 				'icon'  => 'warning',
 				'group' => __( 'General', 'ajforms' ),
 			),
@@ -32501,13 +32501,13 @@ class AJForms_Admin {
 				'group' => __( 'General', 'ajforms' ),
 			),
 			'payments'     => array(
-				'label' => __( 'Stripe Payments', 'ajforms' ),
+				'label' => __( 'Stripe Payments', 'ajforms' ), 'short' => __( 'Stripe', 'ajforms' ),
 				'icon'  => 'cart',
 				'group' => __( 'General', 'ajforms' ),
 			),
 			// Every site, portal or not: a shop-only site edits its Stripe products here too.
 			'product-catalog' => array(
-				'label' => __( 'Product Catalog', 'ajforms' ),
+				'label' => __( 'Product Catalog', 'ajforms' ), 'short' => __( 'Catalog', 'ajforms' ),
 				'icon'  => 'archive',
 				'group' => __( 'General', 'ajforms' ),
 			),
@@ -32520,7 +32520,7 @@ class AJForms_Admin {
 			);
 		}
 		$sections['update'] = array(
-			'label' => __( 'Update AJ Core', 'ajforms' ),
+			'label' => __( 'Update AJ Core', 'ajforms' ), 'short' => __( 'Update', 'ajforms' ),
 			'icon'  => 'update',
 			'group' => __( 'General', 'ajforms' ),
 		);
@@ -32538,16 +32538,17 @@ class AJForms_Admin {
 				'overview'               => array( __( 'Overview', 'ajforms' ), 'welcome-widgets-menus' ),
 				'sync'                   => array( __( 'Sync', 'ajforms' ), 'update' ),
 				'event-log'              => array( __( 'Event Log', 'ajforms' ), 'list-view' ),
-				'db-schema'              => array( __( 'AJCore DB Schema', 'ajforms' ), 'database' ),
-				'calendar'               => array( __( 'Calendar / Reservations', 'ajforms' ), 'calendar-alt' ),
+				'db-schema'              => array( __( 'AJCore DB Schema', 'ajforms' ), 'database', __( 'DB Schema', 'ajforms' ) ),
+				'calendar'               => array( __( 'Calendar / Reservations', 'ajforms' ), 'calendar-alt', __( 'Calendar', 'ajforms' ) ),
 				'api'                    => array( __( 'API', 'ajforms' ), 'rest-api' ),
 				'files'                  => array( __( 'Files', 'ajforms' ), 'media-default' ),
-				'accounting-catalog'     => array( __( 'Products & Services', 'ajforms' ), 'cart' ),
-				'recurring-transactions' => array( __( 'Recurring Transactions', 'ajforms' ), 'update-alt' ),
+				'accounting-catalog'     => array( __( 'Products & Services', 'ajforms' ), 'cart', __( 'Services', 'ajforms' ) ),
+				'recurring-transactions' => array( __( 'Recurring Transactions', 'ajforms' ), 'update-alt', __( 'Recurring', 'ajforms' ) ),
 				'storage'                => array( __( 'Storage', 'ajforms' ), 'cloud' ),
 			) as $cp_key => $cp_meta ) {
 				$sections[ $cp_key ] = array(
 					'label' => $cp_meta[0],
+					'short' => isset( $cp_meta[2] ) ? $cp_meta[2] : $cp_meta[0],
 					'icon'  => $cp_meta[1],
 					'group' => $client_portal_group,
 				);
@@ -32555,10 +32556,11 @@ class AJForms_Admin {
 
 			$comms_group = __( 'Communications', 'ajforms' );
 			foreach ( array(
-				'email-templates' => array( __( 'Email Templates', 'ajforms' ), 'email' ),
+				'email-templates' => array( __( 'Email Templates', 'ajforms' ), 'email', __( 'Templates', 'ajforms' ) ),
 			) as $cp_key => $cp_meta ) {
 				$sections[ $cp_key ] = array(
 					'label' => $cp_meta[0],
+					'short' => isset( $cp_meta[2] ) ? $cp_meta[2] : $cp_meta[0],
 					'icon'  => $cp_meta[1],
 					'group' => $comms_group,
 				);
@@ -32580,19 +32582,24 @@ class AJForms_Admin {
 		$system_group = __( 'System', 'ajforms' );
 		if ( $client_portal_enabled ) {
 			$sections['roles'] = array(
-				'label' => __( 'Role Manager', 'ajforms' ),
+				'label' => __( 'Role Manager', 'ajforms' ), 'short' => __( 'Roles', 'ajforms' ),
 				'icon'  => 'admin-network',
 				'group' => $system_group,
 			);
 		}
 		$sections['shared-db'] = array(
-			'label' => __( 'Site Features / Shared DB', 'ajforms' ),
+			'label' => __( 'Site Features / Shared DB', 'ajforms' ), 'short' => __( 'Shared DB', 'ajforms' ),
 			'icon'  => 'admin-site-alt3',
 			'group' => $system_group,
 		);
 		$sections['scheduled-jobs'] = array(
-			'label' => __( 'Scheduled Jobs', 'ajforms' ),
+			'label' => __( 'Scheduled Jobs', 'ajforms' ), 'short' => __( 'Cron Jobs', 'ajforms' ),
 			'icon'  => 'clock',
+			'group' => $system_group,
+		);
+		$sections['leftovers'] = array(
+			'label' => __( 'Leftover Data', 'ajforms' ),
+			'icon'  => 'trash',
 			'group' => $system_group,
 		);
 
@@ -32625,23 +32632,33 @@ class AJForms_Admin {
 				.ajforms-settings-content h2.is-dup-title{display:none}
 				.ajforms-settings-content .ajforms-settings-head:not(:has(> :not(h2):not(p))){display:none}
 				.ajforms-settings-topbar-update{margin-left:auto;font-size:12.5px;font-weight:600;color:#c2410c;background:#fff7ed;border-radius:999px;padding:4px 12px;text-decoration:none}
-				.ajforms-settings-layout{display:grid;grid-template-columns:212px minmax(0,1fr);min-height:auto}
+				.ajforms-settings-layout{display:grid;grid-template-columns:164px minmax(0,1fr);min-height:auto}
 				.ajforms-settings-sidebar{background:#fff;border-right:1px solid #eceef2;padding:12px 0}
 				.ajforms-settings-menu{display:flex;flex-direction:column;gap:1px}
-				.ajforms-settings-link{display:flex;align-items:center;gap:9px;padding:6px 14px;color:#4b5563;text-decoration:none;font-size:13px;font-weight:600;line-height:1.3}
-				.ajforms-settings-link .dashicons{font-size:16px;width:16px;height:16px}
+				.ajforms-settings-link{display:flex;align-items:center;gap:7px;padding:4px 12px;color:#374151;text-decoration:none;font-size:12.5px;font-weight:600;line-height:1.3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+				.ajforms-settings-link .dashicons{font-size:15px;width:15px;height:15px;flex:none}
+				/* Group colours: icon + label tinted per group; every other link in a group uses the darker shade. */
+				.ajforms-settings-link.g0 .dashicons,.ajforms-settings-group-label.g0{color:#2563eb}.ajforms-settings-link.g0.is-alt{color:#1e40af}
+				.ajforms-settings-link.g1 .dashicons,.ajforms-settings-group-label.g1{color:#0d9488}.ajforms-settings-link.g1.is-alt{color:#115e59}
+				.ajforms-settings-link.g2 .dashicons,.ajforms-settings-group-label.g2{color:#7c3aed}.ajforms-settings-link.g2.is-alt{color:#5b21b6}
+				.ajforms-settings-link.g3 .dashicons,.ajforms-settings-group-label.g3{color:#b45309}.ajforms-settings-link.g3.is-alt{color:#92400e}
 				.ajforms-settings-link:hover{background:#f9fafb;color:#111827}
 				.ajforms-settings-link.is-active{background:#fff7ed;color:#9a3412;font-weight:800;box-shadow:inset 3px 0 0 #ea580c}
 				.ajforms-settings-link.is-active .dashicons{color:#ea580c}
+				.ajforms-settings-link.is-active.is-alt{color:#9a3412}
 				.ajforms-settings-link.is-active:hover{background:#ffedd5}
 				.ajforms-settings-link .ajforms-settings-link-external{margin-left:auto;font-size:13px;width:13px;height:13px;opacity:.5}
-				.ajforms-settings-group-label{margin:12px 14px 3px;font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#9ca3af}
+				.ajforms-settings-group-label{margin:10px 12px 2px;font-size:10px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:#9ca3af}
 				.ajforms-settings-group-label:first-child{margin-top:2px}
 				.ajforms-settings-group{margin-top:6px}
 				.ajforms-settings-sublinks{margin:4px 0 0 30px;padding-left:12px;border-left:1px solid #e5e7eb;display:flex;flex-direction:column;gap:2px}
 				.ajforms-settings-sublinks a{padding:5px 10px;border:1px solid transparent;border-radius:8px;color:#4b5563;text-decoration:none;font-size:12.5px}
 				.ajforms-settings-sublinks a.is-active{border-color:#fb923c;background:#fff7ed;color:#9a3412;font-weight:700}
-				.ajforms-settings-content{padding:10px 18px 18px}
+				.ajforms-settings-content{padding:10px 14px 14px;min-width:0}
+				/* Fit the screen: tables shrink and wrap instead of scrolling sideways. */
+				.ajforms-settings-content table.widefat{table-layout:auto;width:100%}
+				.ajforms-settings-content table.widefat th,.ajforms-settings-content table.widefat td{padding:6px 8px}
+				.ajforms-settings-content table.widefat code{overflow-wrap:anywhere;word-break:break-word}
 				.ajforms-settings-head{margin-bottom:8px}
 				.ajforms-settings-head h2{margin:0 0 2px;font-size:16px;line-height:1.2;color:#111827}
 				.ajforms-settings-head p{margin:0 0 4px;color:#6b7280;font-size:13px;max-width:920px}
@@ -32756,11 +32773,15 @@ class AJForms_Admin {
 							// separate sort) already yields General, then Client Portal, then
 							// Communications, then System in that order.
 							$current_group = null;
+							$group_index   = -1;
+							$item_index    = 0;
 							foreach ( $sections as $section_key => $section_config ) :
 								if ( $section_config['group'] !== $current_group ) :
 									$current_group = $section_config['group'];
+									++$group_index;
+									$item_index = 0;
 									?>
-									<p class="ajforms-settings-group-label"><?php echo esc_html( $current_group ); ?></p>
+									<p class="ajforms-settings-group-label g<?php echo (int) ( $group_index % 4 ); ?>"><?php echo esc_html( $current_group ); ?></p>
 									<?php
 								endif;
 								// Client Portal/Communications/System entries link OUT to the existing
@@ -32772,9 +32793,9 @@ class AJForms_Admin {
 									? add_query_arg( array( 'page' => 'ajforms-cp-settings', 'cp_section' => $section_config['cp_section'] ), admin_url( 'admin.php' ) )
 									: add_query_arg( array( 'page' => 'ajforms-settings', 'section' => $section_key ), admin_url( 'admin.php' ) );
 								?>
-								<a href="<?php echo esc_url( $section_url ); ?>" class="ajforms-settings-link <?php echo ( ! $is_link_out && $section === $section_key ) ? 'is-active' : ''; ?>">
+								<a href="<?php echo esc_url( $section_url ); ?>" title="<?php echo esc_attr( $section_config['label'] ); ?>" class="ajforms-settings-link g<?php echo (int) ( $group_index % 4 ); ?> <?php echo ( $item_index++ % 2 ) ? 'is-alt' : ''; ?> <?php echo ( ! $is_link_out && $section === $section_key ) ? 'is-active' : ''; ?>">
 									<span class="dashicons dashicons-<?php echo esc_attr( $section_config['icon'] ); ?>"></span>
-									<span><?php echo esc_html( $section_config['label'] ); ?></span>
+									<span><?php echo esc_html( isset( $section_config['short'] ) ? $section_config['short'] : $section_config['label'] ); ?></span>
 									<?php if ( $is_link_out ) : ?>
 										<span class="dashicons dashicons-external ajforms-settings-link-external" aria-hidden="true"></span>
 									<?php endif; ?>
@@ -32846,6 +32867,8 @@ class AJForms_Admin {
 							<?php $this->display_portal_shared_db_settings_tab(); ?>
 						<?php elseif ( 'scheduled-jobs' === $section ) : ?>
 							<?php $this->display_scheduled_jobs_section(); ?>
+						<?php elseif ( 'leftovers' === $section ) : ?>
+							<?php AJCore_Leftover_Data::render(); ?>
 						<?php elseif ( 'email-templates' === $section ) : ?>
 							<?php $this->display_email_templates_settings_section(); ?>
 						<?php elseif ( 'db-schema' === $section ) : ?>

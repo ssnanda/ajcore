@@ -44,6 +44,8 @@ require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-mail-util.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-mail-pipelines.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-cron-monitor.php';
 AJCore_Cron_Monitor::init(); // records each WP-Cron run for Settings → Scheduled Jobs
+require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-leftover-data.php';
+AJCore_Leftover_Data::init(); // Settings → System → Leftover Plugin Data
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-marketing.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/product-catalog.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/agreement-acceptance.php';
