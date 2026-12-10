@@ -3750,6 +3750,11 @@ class AJForms_Admin {
 		$tables = array( $this->get_portal_sync_log_items_table(), $this->get_portal_sync_logs_table() );
 		$out    = array( 'rows' => 0, 'mb' => 0.0 );
 		$schema = ! empty( $pdb->dbname ) ? (string) $pdb->dbname : DB_NAME;
+		// MySQL 8 caches these stats for 24h, so a purge wouldn't show until tomorrow. MariaDB
+		// (Hostinger) has no such variable: suppress the error there.
+		$suppressed = $pdb->suppress_errors( true );
+		$pdb->query( 'SET SESSION information_schema_stats_expiry = 0' );
+		$pdb->suppress_errors( $suppressed );
 		$rows   = $pdb->get_results(
 			$pdb->prepare(
 				'SELECT table_rows, data_length + index_length + data_free AS bytes FROM information_schema.tables WHERE table_schema = %s AND table_name IN (%s, %s)',
