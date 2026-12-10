@@ -25601,24 +25601,50 @@ class AJForms_Admin {
 		$crons     = function_exists( '_get_cron_array' ) ? (array) _get_cron_array() : array();
 		$schedules = wp_get_schedules();
 		$now       = time();
+		// Hook-name prefix => plugin. Longest/most specific first; WordPress core is matched by exact
+		// hook name below, not by a 'wp_' prefix (plugins use that prefix too, e.g. wp_formy_).
 		$owners    = array(
-			'ajcore_ra_'  => 'AJCore RA',
-			'ajcore_hoa_' => 'AJCore HOA',
-			'ajcore_'     => 'AJCore',
-			'ajforms_'    => 'AJCore',
-			'ajnanda_'    => 'AJNanda',
-			'ajlisting_'  => 'AJListing',
-			'wp_'         => 'WordPress',
+			'ajcore_ra_'         => 'AJCore RA',
+			'ajcore_hoa_'        => 'AJCore HOA',
+			'ajcore_'            => 'AJCore',
+			'ajforms_'           => 'AJCore',
+			'wp_formy_'          => 'AJCore (old WP Formy name)',
+			'ajnanda_'           => 'AJNanda',
+			'ajlisting_'         => 'AJListing',
+			'freesiem_'          => 'freeSIEM',
+			'llms_'              => 'LifterLMS',
+			'lifterlms_'         => 'LifterLMS',
+			'googlesitekit_'     => 'Site Kit',
+			'fluentform'         => 'Fluent Forms',
+			'astra_'             => 'Astra',
+			'run_weekly_partner_astra' => 'Astra',
+			'action_scheduler'   => 'Action Scheduler',
+			'woocommerce_'       => 'WooCommerce',
+			'wc_'                => 'WooCommerce',
+			'wppb_'              => 'Profile Builder',
+			'cozmos_wppb_'       => 'Profile Builder',
+			'wpseo'              => 'Yoast SEO',
+			'rank_math'          => 'Rank Math',
+			'jetpack'            => 'Jetpack',
+			'hostinger'          => 'Hostinger',
+			'litespeed'          => 'LiteSpeed Cache',
+			'wordfence'          => 'Wordfence',
+			'updraft'            => 'UpdraftPlus',
+			'synchy'             => 'Synchy',
 		);
+		$core_hooks = array( 'wp_version_check', 'wp_update_plugins', 'wp_update_themes', 'wp_scheduled_delete', 'wp_scheduled_auto_draft_delete', 'delete_expired_transients', 'wp_privacy_delete_old_export_files', 'wp_privacy_personal_data_cleanup_requests', 'recovery_mode_clean_expired_keys', 'wp_site_health_scheduled_check', 'wp_update_user_counts', 'wp_delete_temp_updater_backups', 'wp_https_detection', 'wp_update_comment_type_batch', 'upgrader_scheduled_cleanup', 'importer_scheduled_cleanup', 'wp_maybe_auto_update', 'do_pings', 'publish_future_post', 'wp_batch_split_terms', 'wp_split_shared_term_batch' );
 		$rows = array();
 		foreach ( $crons as $timestamp => $hooks ) {
 			foreach ( (array) $hooks as $hook => $events ) {
 				foreach ( (array) $events as $event ) {
-					$owner = __( 'Other', 'ajforms' );
-					foreach ( $owners as $prefix => $label ) {
-						if ( 0 === strpos( (string) $hook, $prefix ) ) {
-							$owner = $label;
-							break;
+					$owner = in_array( (string) $hook, $core_hooks, true ) ? 'WordPress' : __( 'Other', 'ajforms' );
+					if ( 'WordPress' !== $owner ) {
+						$best = 0;
+						foreach ( $owners as $prefix => $label ) {
+							if ( 0 === strpos( (string) $hook, $prefix ) && strlen( $prefix ) > $best ) {
+								$owner = $label;
+								$best  = strlen( $prefix );
+							}
 						}
 					}
 					$interval = isset( $event['interval'] ) ? absint( $event['interval'] ) : 0;
@@ -25629,6 +25655,9 @@ class AJForms_Admin {
 						'next'     => (int) $timestamp,
 						'repeat'   => $sched && isset( $schedules[ $sched ]['display'] ) ? $schedules[ $sched ]['display'] : ( $interval ? human_time_diff( 0, $interval ) : __( 'Once', 'ajforms' ) ),
 						'args'     => empty( $event['args'] ) ? '' : wp_json_encode( $event['args'] ),
+						// No callback hooked = the job fires but nothing runs (usually its plugin was
+						// removed or renamed). A few plugins only hook their handler during cron runs.
+						'orphan'   => ! has_action( (string) $hook ),
 					);
 				}
 			}
@@ -25644,10 +25673,11 @@ class AJForms_Admin {
 			}
 		);
 		$overdue = count( array_filter( $rows, function ( $r ) use ( $now ) { return $r['next'] < $now - 60; } ) );
+		$orphans = count( array_filter( $rows, function ( $r ) { return $r['orphan']; } ) );
 		?>
 		<div class="ajforms-settings-card">
 			<div class="ajcore-section-head"><div><h2 style="margin:0;"><?php esc_html_e( 'Scheduled Jobs', 'ajforms' ); ?></h2></div>
-				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ) ) ); ?></span>
+				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · %5$d no handler · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ), $orphans ) ); ?></span>
 			</div>
 			<table class="widefat striped" style="margin-top:10px;">
 				<thead><tr><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th><?php esc_html_e( 'From', 'ajforms' ); ?></th><th><?php esc_html_e( 'Next run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Repeats', 'ajforms' ); ?></th><th><?php esc_html_e( 'Args', 'ajforms' ); ?></th></tr></thead>
@@ -25658,7 +25688,7 @@ class AJForms_Admin {
 					<?php foreach ( $rows as $row ) : ?>
 						<?php $late = $row['next'] < $now - 60; ?>
 						<tr>
-							<td><code><?php echo esc_html( $row['hook'] ); ?></code></td>
+							<td><code><?php echo esc_html( $row['hook'] ); ?></code><?php if ( $row['orphan'] ) : ?> <span class="ajcore-status-pill off" style="background:#fee2e2;color:#b91c1c;" title="<?php esc_attr_e( 'Nothing on this site handles this job: it fires but does nothing. Usually left behind by a removed or renamed plugin. (A few plugins only attach their handler during cron runs.)', 'ajforms' ); ?>"><?php esc_html_e( 'No handler', 'ajforms' ); ?></span><?php endif; ?></td>
 							<td><?php echo esc_html( $row['owner'] ); ?></td>
 							<td style="white-space:nowrap;<?php echo $late ? 'color:#b91c1c;font-weight:600;' : ''; ?>">
 								<?php echo esc_html( wp_date( 'M j, g:i a', $row['next'] ) ); ?>
