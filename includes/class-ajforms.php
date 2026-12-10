@@ -123,9 +123,13 @@ class AJForms {
 	}
 
 	public function schedule_recurring_events() {
-		// Legacy WP Formy name of the Asana sync; ajforms_daily_asana_sync replaced it and nothing handles it.
-		if ( wp_next_scheduled( 'wp_formy_daily_asana_sync' ) ) {
-			wp_clear_scheduled_hook( 'wp_formy_daily_asana_sync' );
+		// Jobs left behind by renamed/moved code; nothing handles them any more.
+		//   wp_formy_daily_asana_sync     -> ajforms_daily_asana_sync (WP Formy rename)
+		//   ajcore_ra_mail_pipelines_pass -> ajcore_mail_pipelines_pass (RA 0.1.115 moved it back to AJCore)
+		foreach ( array( 'wp_formy_daily_asana_sync', 'ajcore_ra_mail_pipelines_pass' ) as $legacy_hook ) {
+			if ( wp_next_scheduled( $legacy_hook ) ) {
+				wp_clear_scheduled_hook( $legacy_hook );
+			}
 		}
 
 		if ( ! wp_next_scheduled( 'ajforms_daily_asana_sync' ) ) {

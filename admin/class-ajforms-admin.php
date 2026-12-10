@@ -3719,7 +3719,7 @@ class AJForms_Admin {
 		}
 		ignore_user_abort( true ); // finish (and rebuild the table) even if the browser leaves the page
 
-		$result = array( 'deleted' => 0, 'remaining' => false, 'optimized' => false );
+		$result = array( 'deleted' => 0, 'runs' => 0, 'remaining' => false, 'optimized' => false );
 
 		if ( 'all' === $mode ) {
 			$result['deleted'] = absint( $pdb->get_var( "SELECT COUNT(*) FROM `{$items}`" ) );
@@ -3727,6 +3727,10 @@ class AJForms_Admin {
 				return new WP_Error( 'sync_log_truncate_failed', $pdb->last_error ? $pdb->last_error : __( 'TRUNCATE failed.', 'ajforms' ) );
 			}
 			$result['optimized'] = true; // TRUNCATE recreates the table file.
+			// Run summaries too (Sync History), except a run still in progress.
+			$running_since = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::PORTAL_SYNC_STALE_SECONDS );
+			$result['runs'] = absint( $pdb->get_var( $pdb->prepare( "SELECT COUNT(DISTINCT run_key) FROM `{$logs}` WHERE NOT ( status = 'started' AND started_at >= %s )", $running_since ) ) );
+			$pdb->query( $pdb->prepare( "DELETE FROM `{$logs}` WHERE NOT ( status = 'started' AND started_at >= %s )", $running_since ) );
 			return $result;
 		}
 
@@ -3762,6 +3766,7 @@ class AJForms_Admin {
 		$result['remaining'] = $affected >= 20000;
 
 		if ( '' !== $cutoff ) {
+			$result['runs'] = absint( $pdb->get_var( $pdb->prepare( "SELECT COUNT(DISTINCT run_key) FROM `{$logs}` WHERE started_at < %s AND status <> 'started'", $cutoff ) ) );
 			$pdb->query( $pdb->prepare( "DELETE FROM `{$logs}` WHERE started_at < %s AND status <> 'started'", $cutoff ) );
 		}
 
@@ -13093,6 +13098,7 @@ class AJForms_Admin {
 				} else {
 					$args['sync-storage']           = $purge['remaining'] ? 'partial' : 'purged';
 					$args['sync-storage-deleted']   = $purge['deleted'];
+					$args['sync-storage-runs']      = $purge['runs'];
 					$args['sync-storage-optimized'] = $purge['optimized'] ? 1 : 0;
 				}
 			}
@@ -25655,6 +25661,7 @@ class AJForms_Admin {
 						'next'     => (int) $timestamp,
 						'repeat'   => $sched && isset( $schedules[ $sched ]['display'] ) ? $schedules[ $sched ]['display'] : ( $interval ? human_time_diff( 0, $interval ) : __( 'Once', 'ajforms' ) ),
 						'args'     => empty( $event['args'] ) ? '' : wp_json_encode( $event['args'] ),
+						'raw_args' => isset( $event['args'] ) ? (array) $event['args'] : array(),
 						// No callback hooked = the job fires but nothing runs (usually its plugin was
 						// removed or renamed). A few plugins only hook their handler during cron runs.
 						'orphan'   => ! has_action( (string) $hook ),
@@ -25662,6 +25669,30 @@ class AJForms_Admin {
 				}
 			}
 		}
+		$runs = class_exists( 'AJCore_Cron_Monitor' ) ? AJCore_Cron_Monitor::get_runs() : array();
+		foreach ( $rows as &$row ) {
+			$row['run']    = isset( $runs[ $row['hook'] ] ) ? $runs[ $row['hook'] ] : array();
+			$row['status'] = class_exists( 'AJCore_Cron_Monitor' ) ? AJCore_Cron_Monitor::status_of( $row['run'] ) : '';
+			// Seen firing with nothing attached overrides the page-load guess (some plugins hook only in cron).
+			if ( 'no_handler' === $row['status'] ) {
+				$row['orphan'] = true;
+			} elseif ( in_array( $row['status'], array( 'ok', 'failed', 'running', 'stuck' ), true ) ) {
+				$row['orphan'] = false;
+			}
+			$row['problem'] = $row['orphan'] || in_array( $row['status'], array( 'failed', 'stuck' ), true );
+		}
+		unset( $row );
+		$problems   = count( array_filter( $rows, function ( $r ) { return $r['problem']; } ) );
+		$only_bad   = ! empty( $_GET['cron-problems'] );
+		$since      = class_exists( 'AJCore_Cron_Monitor' ) ? AJCore_Cron_Monitor::tracking_since() : 0;
+		$jobs_url   = add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'scheduled-jobs' ), admin_url( 'admin.php' ) );
+		$status_ui  = array(
+			'ok'         => array( __( 'OK', 'ajforms' ), '#dcfce7', '#166534' ),
+			'running'    => array( __( 'Running', 'ajforms' ), '#dbeafe', '#1e40af' ),
+			'stuck'      => array( __( 'Never finished', 'ajforms' ), '#fee2e2', '#b91c1c' ),
+			'failed'     => array( __( 'Failed', 'ajforms' ), '#fee2e2', '#b91c1c' ),
+			'no_handler' => array( __( 'Did nothing', 'ajforms' ), '#fee2e2', '#b91c1c' ),
+		);
 		// AJCore family first, then by next run.
 		$rank = function ( $owner ) {
 			return 0 === strpos( $owner, 'AJCore' ) ? 0 : ( 'WordPress' === $owner ? 2 : 1 );
@@ -25676,26 +25707,57 @@ class AJForms_Admin {
 		$orphans = count( array_filter( $rows, function ( $r ) { return $r['orphan']; } ) );
 		?>
 		<div class="ajforms-settings-card">
+			<?php if ( isset( $_GET['cron-removed'] ) && '' !== $_GET['cron-removed'] ) : ?>
+				<div class="notice notice-success inline"><p><?php echo esc_html( sprintf( __( 'Removed %s. If its plugin is still active it may schedule it again.', 'ajforms' ), sanitize_text_field( wp_unslash( $_GET['cron-removed'] ) ) ) ); ?></p></div>
+			<?php elseif ( ! empty( $_GET['cron-error'] ) ) : ?>
+				<div class="notice notice-error inline"><p><?php esc_html_e( 'Job not removed: it already ran or changed. Reload and try again.', 'ajforms' ); ?></p></div>
+			<?php endif; ?>
 			<div class="ajcore-section-head"><div><h2 style="margin:0;"><?php esc_html_e( 'Scheduled Jobs', 'ajforms' ); ?></h2></div>
-				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · %5$d no handler · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ), $orphans ) ); ?></span>
+				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · %5$d no handler · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ), $orphans ) ); ?><?php if ( $since ) : ?> · <?php echo esc_html( sprintf( __( 'runs tracked since %s', 'ajforms' ), wp_date( 'M j, g:i a', $since ) ) ); ?><?php endif; ?>
+					· <?php if ( $only_bad ) : ?><a href="<?php echo esc_url( $jobs_url ); ?>"><?php esc_html_e( 'Show all', 'ajforms' ); ?></a><?php else : ?><a href="<?php echo esc_url( add_query_arg( 'cron-problems', 1, $jobs_url ) ); ?>" style="<?php echo $problems ? 'color:#b91c1c;font-weight:600;' : ''; ?>"><?php echo esc_html( sprintf( __( 'Problems only (%d)', 'ajforms' ), $problems ) ); ?></a><?php endif; ?></span>
 			</div>
 			<table class="widefat striped" style="margin-top:10px;">
-				<thead><tr><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th><?php esc_html_e( 'From', 'ajforms' ); ?></th><th><?php esc_html_e( 'Next run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Repeats', 'ajforms' ); ?></th><th><?php esc_html_e( 'Args', 'ajforms' ); ?></th></tr></thead>
+				<thead><tr><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th><?php esc_html_e( 'From', 'ajforms' ); ?></th><th><?php esc_html_e( 'Last run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Status', 'ajforms' ); ?></th><th><?php esc_html_e( 'Next run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Repeats', 'ajforms' ); ?></th><th><?php esc_html_e( 'Args', 'ajforms' ); ?></th><th></th></tr></thead>
 				<tbody>
 					<?php if ( empty( $rows ) ) : ?>
-						<tr><td colspan="5"><?php esc_html_e( 'No scheduled jobs.', 'ajforms' ); ?></td></tr>
+						<tr><td colspan="8"><?php esc_html_e( 'No scheduled jobs.', 'ajforms' ); ?></td></tr>
 					<?php endif; ?>
 					<?php foreach ( $rows as $row ) : ?>
-						<?php $late = $row['next'] < $now - 60; ?>
+						<?php
+						if ( $only_bad && ! $row['problem'] ) {
+							continue;
+						}
+						$late = $row['next'] < $now - 60;
+						$run  = $row['run'];
+						?>
 						<tr>
 							<td><code><?php echo esc_html( $row['hook'] ); ?></code><?php if ( $row['orphan'] ) : ?> <span class="ajcore-status-pill off" style="background:#fee2e2;color:#b91c1c;" title="<?php esc_attr_e( 'Nothing on this site handles this job: it fires but does nothing. Usually left behind by a removed or renamed plugin. (A few plugins only attach their handler during cron runs.)', 'ajforms' ); ?>"><?php esc_html_e( 'No handler', 'ajforms' ); ?></span><?php endif; ?></td>
 							<td><?php echo esc_html( $row['owner'] ); ?></td>
+							<td style="white-space:nowrap;">
+								<?php if ( ! empty( $run['start'] ) ) : ?>
+									<?php echo esc_html( wp_date( 'M j, g:i a', (int) $run['start'] ) ); ?>
+									<span class="description">(<?php echo esc_html( sprintf( __( '%s ago', 'ajforms' ), human_time_diff( (int) $run['start'], $now ) ) ); ?><?php if ( isset( $run['secs'] ) && 'running' !== $run['status'] ) : ?> · <?php echo esc_html( $run['secs'] < 1 ? '<1s' : ( $run['secs'] < 60 ? round( $run['secs'] ) . 's' : human_time_diff( 0, (int) $run['secs'] ) ) ); ?><?php endif; ?>)</span>
+								<?php else : ?>
+									<span class="description">—</span>
+								<?php endif; ?>
+							</td>
+							<td>
+								<?php if ( isset( $status_ui[ $row['status'] ] ) ) : $ui = $status_ui[ $row['status'] ]; ?>
+									<span class="ajcore-status-pill" style="background:<?php echo esc_attr( $ui[1] ); ?>;color:<?php echo esc_attr( $ui[2] ); ?>;" title="<?php echo esc_attr( trim( ( $run['error'] ?? '' ) . ' ' . sprintf( __( 'OK %1$d · failed %2$d · did nothing %3$d', 'ajforms' ), (int) ( $run['ok'] ?? 0 ), (int) ( $run['failed'] ?? 0 ), (int) ( $run['no_handler'] ?? 0 ) ) ) ); ?>"><?php echo esc_html( $ui[0] ); ?></span>
+									<?php if ( ! empty( $run['error'] ) ) : ?><div class="description" style="color:#b91c1c;font-size:11px;"><?php echo esc_html( mb_strimwidth( $run['error'], 0, 90, '…' ) ); ?></div><?php endif; ?>
+								<?php endif; ?>
+							</td>
 							<td style="white-space:nowrap;<?php echo $late ? 'color:#b91c1c;font-weight:600;' : ''; ?>">
 								<?php echo esc_html( wp_date( 'M j, g:i a', $row['next'] ) ); ?>
 								<span class="description">(<?php echo esc_html( $late ? sprintf( __( '%s overdue', 'ajforms' ), human_time_diff( $row['next'], $now ) ) : sprintf( __( 'in %s', 'ajforms' ), human_time_diff( $now, $row['next'] ) ) ); ?>)</span>
 							</td>
 							<td><?php echo esc_html( $row['repeat'] ); ?></td>
 							<td><?php if ( '' !== $row['args'] ) : ?><code style="font-size:11px;"><?php echo esc_html( mb_strimwidth( $row['args'], 0, 80, '…' ) ); ?></code><?php endif; ?></td>
+							<td style="text-align:right;">
+								<?php if ( class_exists( 'AJCore_Cron_Monitor' ) && 'WordPress' !== $row['owner'] ) : ?>
+									<a class="button button-small" style="<?php echo $row['problem'] ? 'background:#dc2626;border-color:#b91c1c;color:#fff;' : ''; ?>" href="<?php echo esc_url( AJCore_Cron_Monitor::remove_url( $row['hook'], $row['next'], $row['raw_args'] ) ); ?>" onclick="return window.confirm('<?php echo esc_js( sprintf( __( 'Remove %s from the schedule? A run already in progress is not interrupted. If its plugin is active it may schedule it again.', 'ajforms' ), $row['hook'] ) ); ?>');"><?php esc_html_e( 'Remove', 'ajforms' ); ?></a>
+								<?php endif; ?>
+							</td>
 						</tr>
 					<?php endforeach; ?>
 				</tbody>
@@ -25817,7 +25879,7 @@ class AJForms_Admin {
 				<?php endif; ?>
 				<?php if ( $sync_owner ) : ?>
 				<button type="submit" id="ajcore-sync-purge-btn" class="button" style="margin-left:auto;background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Deletes sync log entries older than the date shown, plus "nothing changed" entries of any age. Recent changes and failures are kept. Also runs daily after a sync.', 'ajforms' ); ?>"><?php echo esc_html( $settings['log_retention_days'] > 0 ? sprintf( __( 'Clean Up Sync Log Older Than %s', 'ajforms' ), gmdate( 'M j, Y g:i A', $this->get_portal_sync_log_cutoff( $settings['log_retention_days'] ) ) ) : __( 'Clean Up Sync Log', 'ajforms' ) ); ?></button>
-				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete the entire sync log, including recent changes and failures? Customer, billing and Stripe data are not affected.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Delete Entire Sync Log', 'ajforms' ); ?></button>
+				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete the entire sync log and Sync History, including recent changes and failures? Customer, billing and Stripe data are not affected.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Delete Entire Sync Log', 'ajforms' ); ?></button>
 				<?php endif; ?>
 			</div>
 			<?php if ( isset( $_GET['portal-sync-settings'] ) ) : ?>
@@ -25841,7 +25903,12 @@ class AJForms_Admin {
 			<?php if ( 'purged' === $sync_notice || 'partial' === $sync_notice ) : ?>
 				<div class="notice <?php echo 'partial' === $sync_notice ? 'notice-warning' : 'notice-success'; ?> inline"><p>
 					<?php
-					echo esc_html( sprintf( __( 'Deleted %s sync log entries.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) ) );
+					$deleted_runs = isset( $_GET['sync-storage-runs'] ) ? absint( $_GET['sync-storage-runs'] ) : 0;
+					echo esc_html(
+						$deleted_runs
+							? sprintf( __( 'Deleted %1$s sync runs and %2$s log entries.', 'ajforms' ), number_format_i18n( $deleted_runs ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) )
+							: sprintf( __( 'Deleted %s sync log entries.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) )
+					);
 					echo ' ';
 					if ( 'partial' === $sync_notice ) {
 						esc_html_e( 'More remain: click the button again.', 'ajforms' );

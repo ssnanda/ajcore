@@ -3,7 +3,7 @@
  * Plugin Name:       AJ Core
  * Plugin URI:        https://github.com/ssnanda/ajcore
  * Description:       A modular WordPress business toolkit for forms, payments, portals, auth, CRM, and automations.
- * Version: 0.11.96
+ * Version: 0.11.97
  * Author:            IT Spector LLC
  * Author URI:        https://itspector.com
  * Update URI:        false
@@ -18,7 +18,7 @@ if ( ! defined( 'WPINC' ) ) {
 }
 
 if ( ! defined( 'AJCORE_VERSION' ) ) {
-	define( 'AJCORE_VERSION', '0.11.96' );
+	define( 'AJCORE_VERSION', '0.11.97' );
 }
 
 if ( ! defined( 'AJCORE_PLUGIN_DIR' ) ) {
@@ -42,6 +42,8 @@ require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-pipeline.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-pipeline-tab.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-mail-util.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-mail-pipelines.php';
+require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-cron-monitor.php';
+AJCore_Cron_Monitor::init(); // records each WP-Cron run for Settings → Scheduled Jobs
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-marketing.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/product-catalog.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/agreement-acceptance.php';
