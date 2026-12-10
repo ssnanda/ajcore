@@ -25610,6 +25610,16 @@ class AJForms_Admin {
 		?>
 		<?php
 		$sync_owner   = $this->is_portal_sync_owner();
+		// A job from the last 30 minutes still 'started' = a sync is running (older ones are stale).
+		$sync_running = false;
+		$stale_cutoff = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::PORTAL_SYNC_STALE_SECONDS );
+		foreach ( (array) $logs as $running_log ) {
+			if ( 'started' === $running_log->status && (string) $running_log->started_at >= $stale_cutoff ) {
+				$sync_running = true;
+				break;
+			}
+		}
+		$sync_just_queued = isset( $_GET['portal-sync-queued'] );
 		$sync_storage = $this->get_portal_sync_history_storage();
 		$sync_notice  = isset( $_GET['sync-storage'] ) ? sanitize_key( wp_unslash( $_GET['sync-storage'] ) ) : '';
 		?>
@@ -25639,7 +25649,17 @@ class AJForms_Admin {
 			<div class="ajcore-section-head"><div><h2 style="margin:0;"><?php esc_html_e( 'Sync Center', 'ajforms' ); ?></h2></div><code title="<?php esc_attr_e( 'Stripe webhook URL', 'ajforms' ); ?>"><?php echo esc_html( add_query_arg( 'ajcore_stripe_webhook', '1', home_url( '/' ) ) ); ?></code></div>
 			<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0;">
 				<?php if ( $sync_owner ) : ?>
-					<a class="button button-primary" href="<?php echo esc_url( $sync_url ); ?>"><?php esc_html_e( 'Run Sync Now', 'ajforms' ); ?></a>
+					<?php if ( $sync_running || $sync_just_queued ) : ?>
+						<span class="button button-primary disabled" aria-disabled="true" style="pointer-events:none;opacity:.75;"><span class="spinner is-active" style="float:none;margin:-2px 6px 0 0;"></span><?php esc_html_e( 'Sync Running…', 'ajforms' ); ?></span>
+					<?php else : ?>
+						<a class="button button-primary" href="<?php echo esc_url( $sync_url ); ?>"><?php esc_html_e( 'Run Sync Now', 'ajforms' ); ?></a>
+					<?php endif; ?>
+				<?php endif; ?>
+				<?php if ( $sync_owner ) : // the schedule only runs on the Master; other sites' values are stale ?>
+				<span style="align-self:center;margin-left:6px;font-size:14px;">
+					<strong id="ajcore-sync-next-run"><?php echo esc_html( sprintf( __( 'Next: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) ); ?></strong>
+					<?php if ( $last_run ) : ?><span style="color:#94a3b8;margin:0 6px;">·</span><strong><?php echo esc_html( sprintf( __( 'Last: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) ); ?></strong><?php endif; ?>
+				</span>
 				<?php endif; ?>
 				<?php if ( $sync_owner ) : ?>
 				<button type="submit" id="ajcore-sync-purge-btn" class="button" style="margin-left:auto;background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Deletes sync log entries older than the date shown, plus "nothing changed" entries of any age. Recent changes and failures are kept. Also runs daily after a sync.', 'ajforms' ); ?>"><?php echo esc_html( $settings['log_retention_days'] > 0 ? sprintf( __( 'Clean Up Sync Log Older Than %s', 'ajforms' ), gmdate( 'M j, Y g:i A', $this->get_portal_sync_log_cutoff( $settings['log_retention_days'] ) ) ) : __( 'Clean Up Sync Log', 'ajforms' ) ); ?></button>
@@ -25698,7 +25718,7 @@ class AJForms_Admin {
 					<?php foreach ( $jobs as $job_key => $job_label ) : ?>
 						<label><input type="checkbox" name="sync_jobs[]" value="<?php echo esc_attr( $job_key ); ?>" <?php checked( in_array( $job_key, $settings['jobs'], true ) ); ?>> <?php echo esc_html( $job_label ); ?></label>
 					<?php endforeach; ?>
-					<span class="description" style="margin-left:auto;"><span id="ajcore-sync-autosave-status" style="color:#15803d;font-weight:600;margin-right:8px;"></span><span id="ajcore-sync-next-run"><?php echo esc_html( sprintf( __( 'Next: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) ); ?></span><?php echo esc_html( $last_run ? ' · ' . sprintf( __( 'Last: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) : '' ); ?></span>
+					<span class="description" style="margin-left:auto;"><span id="ajcore-sync-autosave-status" style="color:#15803d;font-weight:600;"></span></span>
 				</div>
 				<div style="display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;margin:8px 0 0;padding:8px 12px;border:1px solid #dbe7f3;border-radius:10px;background:#f8fafc;">
 					<?php // Detail rows live in the shared portal DB and count toward its hosting quota (see purge_portal_sync_history()). ?>
@@ -25788,26 +25808,19 @@ class AJForms_Admin {
 		// Live-ish history: while a job from the last 30 minutes is still 'started', reload every
 		// 10s so the table reaches its final state on its own. Right after "Sync now" the cron
 		// event may not have written a row yet, so reload once more (dropping the flag so it stops).
-		$sync_running = false;
-		$stale_cutoff = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::PORTAL_SYNC_STALE_SECONDS );
-		foreach ( (array) $logs as $running_log ) {
-			if ( 'started' === $running_log->status && (string) $running_log->started_at >= $stale_cutoff ) {
-				$sync_running = true;
-				break;
-			}
-		}
-		$sync_just_queued = isset( $_GET['portal-sync-queued'] );
+		// $sync_running / $sync_just_queued are set at the top of this view (the Sync Center button uses them).
 		?>
 		<?php if ( $sync_running || $sync_just_queued ) : ?>
 		<script>
 		setTimeout(function () {
 			var u = new URL(window.location.href);
 			u.searchParams.delete('portal-sync-queued');
+			try { sessionStorage.setItem('ajcSync:scroll', String(window.scrollY)); } catch (e) {}
 			window.location.replace(u.toString());
 		}, <?php echo $sync_running ? 10000 : 5000; ?>);
 		</script>
 		<?php endif; ?>
-		<details class="ajforms-settings-card">
+		<details class="ajforms-settings-card" data-ajc-persist="history">
 			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— running, refreshes every 10s', 'ajforms' ); ?></span><?php endif; ?></h3>
 				<?php
 				$history_bits = array(
@@ -25894,7 +25907,7 @@ class AJForms_Admin {
 								<td><?php echo esc_html( ucfirst( $run['source'] ) ); ?></td>
 								<td><span class="ajcore-status-pill <?php echo esc_attr( $run_class ); ?>"><?php echo esc_html( $run_status ); ?></span></td>
 								<td>
-									<details <?php echo $run['open'] ? 'open' : ''; ?>>
+									<details <?php echo $run['open'] ? 'open' : ''; ?> data-ajc-persist="<?php echo esc_attr( 'run-' . $run['key'] ); ?>">
 										<summary style="cursor:pointer;">
 											<?php
 											$job_bits = array();
@@ -26011,7 +26024,7 @@ class AJForms_Admin {
 		</details>
 
 		<?php if ( $sync_owner ) : ?>
-		<details class="ajforms-settings-card">
+		<details class="ajforms-settings-card" data-ajc-persist="master-reset">
 		<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Master Reset', 'ajforms' ); ?></h3></summary>
 		<form method="post" onsubmit="return window.confirm('<?php echo esc_js( __( 'Run AJ Core Client Portal master reset? This deletes rebuildable Stripe product/subscription/transaction cache, generated billing ledger rows, generated service snapshots, and sync history. It keeps WordPress users, portal mappings/access, files, compliance items, service requests, service usage states, forms, leads, and plugin settings.', 'ajforms' ) ); ?>');">
 			<?php wp_nonce_field( 'ajcore_portal_master_reset', 'ajcore_portal_master_reset_nonce' ); ?>
@@ -26052,6 +26065,24 @@ class AJForms_Admin {
 		</form>
 		</details>
 		<?php endif; ?>
+		<script>
+		( function () {
+			// The page reloads every 10s while a sync runs; keep expanded sections and scroll position.
+			var store;
+			try { store = window.sessionStorage; } catch ( e ) { return; }
+			document.querySelectorAll( 'details[data-ajc-persist]' ).forEach( function ( d ) {
+				var key = 'ajcSync:open:' + d.getAttribute( 'data-ajc-persist' );
+				var saved = store.getItem( key );
+				if ( '1' === saved ) { d.open = true; } else if ( '0' === saved && ! d.hasAttribute( 'open' ) ) { d.open = false; }
+				d.addEventListener( 'toggle', function () { store.setItem( key, d.open ? '1' : '0' ); } );
+			} );
+			var y = store.getItem( 'ajcSync:scroll' );
+			if ( null !== y ) {
+				store.removeItem( 'ajcSync:scroll' );
+				window.scrollTo( 0, parseInt( y, 10 ) || 0 );
+			}
+		} )();
+		</script>
 		<?php
 	}
 
