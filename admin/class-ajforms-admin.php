@@ -3810,107 +3810,145 @@ class AJForms_Admin {
 	}
 
 	/**
-	 * A run that added nothing and failed nothing carries no information beyond "sync ran", so:
-	 *  1. fold every consecutive no-change run before it into it (repeat count + earliest start), and
-	 *  2. store it as ONE sync_logs row (job_name 'all', per-job counts in stats.jobs) instead of
-	 *     one row per job.
-	 * History then shows "No changes × N since …". Runs with log entries (inserts, failures, late
-	 * fees) are never touched.
+	 * Closes job rows still 'started' after PORTAL_SYNC_STALE_SECONDS: their PHP process was killed
+	 * too hard for its shutdown handler (host limits, a DB write refused over quota, …). Without
+	 * this they show as "Running" forever and block history compaction.
 	 */
-	private function collapse_unchanged_portal_sync_run( $run_key ) {
+	private function close_stale_portal_sync_logs() {
+		$pdb   = $this->get_pdb();
+		$logs  = $this->get_portal_sync_logs_table();
+		$stale = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::PORTAL_SYNC_STALE_SECONDS );
+		$pdb->query(
+			$pdb->prepare(
+				"UPDATE `{$logs}` SET status = 'failed', message = %s, finished_at = started_at WHERE status = 'started' AND started_at < %s",
+				$this->get_portal_sync_message( __( 'Interrupted: the sync process stopped before this job finished.', 'ajforms' ), array( 'interrupted' => 1 ) ),
+				$stale
+			)
+		);
+	}
+
+	/**
+	 * Folds every stretch of consecutive no-change runs into one row. A run is "no change" when all
+	 * its jobs succeeded, it inserted and failed nothing, and it has no log entries left. Each
+	 * stretch becomes its newest run, stored as ONE sync_logs row (job_name 'all', per-job counts in
+	 * stats.jobs, stats.repeats = runs folded, stats.since = start of the stretch). Failures and
+	 * runs with new records break a stretch and keep their own rows. Idempotent; cheap once compact.
+	 */
+	private function compact_portal_sync_history() {
 		$pdb   = $this->get_pdb();
 		$logs  = $this->get_portal_sync_logs_table();
 		$items = $this->get_portal_sync_log_items_table();
-		if ( '' === (string) $run_key ) {
+
+		$rows = $pdb->get_results( "SELECT id, run_key, job_name, status, records_synced, message, started_at, finished_at FROM `{$logs}` WHERE run_key <> '' ORDER BY id ASC" );
+		if ( empty( $rows ) ) {
 			return;
 		}
-
-		$current = $pdb->get_results( $pdb->prepare( "SELECT * FROM `{$logs}` WHERE run_key = %s ORDER BY id ASC", $run_key ) );
-		if ( empty( $current ) ) {
-			return;
-		}
-		$cur_ids = array_map( 'intval', wp_list_pluck( $current, 'id' ) );
-		if ( absint( $pdb->get_var( 'SELECT COUNT(*) FROM `' . $items . '` WHERE log_id IN (' . implode( ',', $cur_ids ) . ')' ) ) > 0 ) {
-			return; // something worth keeping was logged (e.g. a late fee)
+		$item_logs = array();
+		foreach ( (array) $pdb->get_col( "SELECT DISTINCT log_id FROM `{$items}`" ) as $log_id ) {
+			$item_logs[ (int) $log_id ] = true;
 		}
 
-		$job_counts = $this->get_portal_sync_run_job_counts( $current );
-		$job_set    = array_keys( $job_counts );
-		sort( $job_set );
-		$first    = $this->decode_portal_sync_message( $current[0]->message );
-		$repeats  = max( 1, absint( isset( $first['stats']['repeats'] ) ? $first['stats']['repeats'] : 1 ) );
-		$since    = ! empty( $first['stats']['since'] ) ? (string) $first['stats']['since'] : (string) $current[0]->started_at;
-		$finished = '';
-		$updated  = 0;
-		foreach ( $current as $row ) {
-			$finished = max( $finished, (string) $row->finished_at );
+		// Runs in order of their first job row.
+		$runs = array();
+		foreach ( $rows as $row ) {
+			$runs[ (string) $row->run_key ][] = $row;
 		}
-		$updated = $this->get_portal_sync_run_stat( $current, 'updated' );
 
-		// 1. Walk back through consecutive no-change runs with the same jobs.
-		for ( $guard = 0; $guard < 500; $guard++ ) {
-			$prev_key = (string) $pdb->get_var( $pdb->prepare( "SELECT run_key FROM `{$logs}` WHERE run_key <> %s AND run_key <> '' AND id < %d ORDER BY id DESC LIMIT 1", $run_key, min( $cur_ids ) ) );
-			if ( '' === $prev_key ) {
-				break;
+		$chain = array();
+		$flush = function () use ( &$chain, $pdb, $logs ) {
+			$target = end( $chain );
+			if ( false === $target || ( 1 === count( $chain ) && 1 === count( $target ) && 'all' === $target[0]->job_name ) ) {
+				$chain = array();
+				return; // nothing to fold, already one compact row
 			}
-			$previous = $pdb->get_results( $pdb->prepare( "SELECT * FROM `{$logs}` WHERE run_key = %s ORDER BY id ASC", $prev_key ) );
-			$prev_set = array_keys( $this->get_portal_sync_run_job_counts( $previous ) );
-			sort( $prev_set );
-			if ( empty( $previous ) || $prev_set !== $job_set ) {
-				break;
+			$repeats = 0;
+			foreach ( $chain as $run_rows ) {
+				$decoded  = $this->decode_portal_sync_message( $run_rows[0]->message );
+				$repeats += max( 1, absint( isset( $decoded['stats']['repeats'] ) ? $decoded['stats']['repeats'] : 1 ) );
 			}
-			foreach ( $previous as $row ) {
-				if ( 'success' !== $row->status ) {
-					break 2;
+			$first_run   = reset( $chain );
+			$first_stats = $this->decode_portal_sync_message( $first_run[0]->message );
+			$since       = ! empty( $first_stats['stats']['since'] ) ? (string) $first_stats['stats']['since'] : (string) $first_run[0]->started_at;
+			$job_counts  = $this->get_portal_sync_run_job_counts( $target );
+			$finished    = '';
+			foreach ( $target as $row ) {
+				$finished = max( $finished, (string) $row->finished_at );
+			}
+			$total = array_sum( $job_counts );
+			$pdb->update(
+				$logs,
+				array(
+					'job_name'       => 'all',
+					'status'         => 'success',
+					'records_synced' => $total,
+					'finished_at'    => '' !== $finished ? $finished : (string) $target[0]->started_at,
+					'message'        => wp_json_encode(
+						array(
+							'summary' => sprintf( __( 'No changes. %d records read.', 'ajforms' ), $total ),
+							'stats'   => array( 'inserted' => 0, 'failed' => 0, 'jobs' => $job_counts, 'repeats' => $repeats, 'since' => $since ),
+						)
+					),
+				),
+				array( 'id' => (int) $target[0]->id ),
+				array( '%s', '%s', '%d', '%s', '%s' ),
+				array( '%d' )
+			);
+			$drop = array();
+			foreach ( $chain as $run_rows ) {
+				foreach ( $run_rows as $row ) {
+					if ( (int) $row->id !== (int) $target[0]->id ) {
+						$drop[] = (int) $row->id;
+					}
 				}
 			}
-			if ( $this->get_portal_sync_run_stat( $previous, 'inserted' ) + $this->get_portal_sync_run_stat( $previous, 'failed' ) > 0 ) {
-				break;
+			foreach ( array_chunk( $drop, 500 ) as $ids ) {
+				$pdb->query( "DELETE FROM `{$logs}` WHERE id IN (" . implode( ',', $ids ) . ')' );
 			}
-			$in = implode( ',', array_map( 'intval', wp_list_pluck( $previous, 'id' ) ) );
-			if ( absint( $pdb->get_var( "SELECT COUNT(*) FROM `{$items}` WHERE log_id IN ({$in})" ) ) > 0 ) {
-				break;
+			$chain = array();
+		};
+
+		$chain_set = null;
+		foreach ( $runs as $run_rows ) {
+			$clean = true;
+			foreach ( $run_rows as $row ) {
+				if ( 'success' !== $row->status || isset( $item_logs[ (int) $row->id ] ) ) {
+					$clean = false;
+					break;
+				}
 			}
-
-			$prev_first = $this->decode_portal_sync_message( $previous[0]->message );
-			$repeats   += max( 1, absint( isset( $prev_first['stats']['repeats'] ) ? $prev_first['stats']['repeats'] : 1 ) );
-			$since      = ! empty( $prev_first['stats']['since'] ) ? (string) $prev_first['stats']['since'] : (string) $previous[0]->started_at;
-			$pdb->query( "DELETE FROM `{$logs}` WHERE id IN ({$in})" );
+			if ( $clean && $this->get_portal_sync_run_stat( $run_rows, 'inserted' ) + $this->get_portal_sync_run_stat( $run_rows, 'failed' ) > 0 ) {
+				$clean = false;
+			}
+			if ( ! $clean ) {
+				$flush();
+				$chain_set = null;
+				continue;
+			}
+			$set = array_keys( $this->get_portal_sync_run_job_counts( $run_rows ) );
+			sort( $set );
+			if ( null !== $chain_set && $set !== $chain_set ) {
+				$flush();
+			}
+			$chain[]   = $run_rows;
+			$chain_set = $set;
 		}
-
-		// 2. Store this run as one row.
-		$total   = array_sum( $job_counts );
-		$message = array(
-			'summary' => sprintf( __( 'No changes. %d records read.', 'ajforms' ), $total ),
-			'stats'   => array(
-				'inserted' => 0,
-				'updated'  => $updated,
-				'failed'   => 0,
-				'jobs'     => $job_counts,
-				'repeats'  => $repeats,
-				'since'    => $since,
-			),
-		);
-		$pdb->update(
-			$logs,
-			array( 'job_name' => 'all', 'records_synced' => $total, 'message' => wp_json_encode( $message ), 'finished_at' => '' !== $finished ? $finished : current_time( 'mysql' ) ),
-			array( 'id' => (int) $current[0]->id ),
-			array( '%s', '%d', '%s', '%s' ),
-			array( '%d' )
-		);
-		if ( count( $cur_ids ) > 1 ) {
-			$pdb->query( 'DELETE FROM `' . $logs . '` WHERE id IN (' . implode( ',', array_slice( $cur_ids, 1 ) ) . ')' );
-		}
+		$flush();
 	}
 
-	/** Daily purge, run after a sync finishes. */
+	/**
+	 * After each sync: close stuck runs, purge the sync log (daily, or after every sync while a
+	 * backlog is left over from a time-limited pass), then fold no-change runs.
+	 */
 	private function maybe_purge_portal_sync_history() {
+		$this->close_stale_portal_sync_logs();
 		$last_run = absint( get_option( 'ajcore_portal_sync_history_last_purge', 0 ) );
-		if ( $last_run > ( time() - DAY_IN_SECONDS ) ) {
-			return;
+		$backlog  = (bool) get_option( 'ajcore_portal_sync_history_purge_pending', false );
+		if ( $backlog || $last_run <= ( time() - DAY_IN_SECONDS ) ) {
+			update_option( 'ajcore_portal_sync_history_last_purge', time(), false );
+			$result = $this->purge_portal_sync_history( 'purge' );
+			update_option( 'ajcore_portal_sync_history_purge_pending', ( is_array( $result ) && $result['remaining'] ) ? 1 : 0, false );
 		}
-		update_option( 'ajcore_portal_sync_history_last_purge', time(), false );
-		$this->purge_portal_sync_history( 'purge' );
+		$this->compact_portal_sync_history();
 	}
 
 	/** Rows and approximate size of the sync-history tables (information_schema estimates). */
@@ -5052,7 +5090,6 @@ class AJForms_Admin {
 			register_shutdown_function( array( $this, 'close_interrupted_portal_sync_log' ) );
 		}
 
-		$run_changes = 0; // records inserted or failed across this run's jobs
 		foreach ( $jobs as $job ) {
 			$label  = isset( $available_jobs[ $job ] ) ? $available_jobs[ $job ] : $job;
 			$log_id = $this->write_portal_sync_log( $run_key, $source, $job, 'started', 0, sprintf( __( '%s sync started.', 'ajforms' ), $label ) );
@@ -5092,17 +5129,12 @@ class AJForms_Admin {
 				$this->add_portal_sync_warning( $warning );
 			}
 			$this->write_portal_sync_log( $run_key, $source, $job, 'success', $count, $this->get_portal_sync_message( sprintf( __( '%1$s sync completed. %2$d records refreshed.', 'ajforms' ), $label, $count ), $this->portal_sync_stats ), $log_id );
-			$run_changes += absint( $this->portal_sync_stats['inserted'] ) + absint( $this->portal_sync_stats['failed'] );
 			$this->portal_sync_current_log_id  = 0;
 			$this->portal_sync_current_run_key = '';
 			$this->portal_sync_current_job     = '';
 		}
 
-		if ( empty( $errors ) && 0 === $run_changes ) {
-			$this->collapse_unchanged_portal_sync_run( $run_key );
-		}
-
-		$this->maybe_purge_portal_sync_history();
+		$this->maybe_purge_portal_sync_history(); // also folds this run if it changed nothing
 
 		if ( ! empty( $errors ) ) {
 			return new WP_Error( 'portal_sync_failed', implode( ' | ', $errors ) );
@@ -13050,6 +13082,11 @@ class AJForms_Admin {
 
 			if ( in_array( $storage_action, array( 'purge', 'all' ), true ) ) {
 				$purge = $this->purge_portal_sync_history( $storage_action );
+				if ( ! is_wp_error( $purge ) ) {
+					update_option( 'ajcore_portal_sync_history_purge_pending', $purge['remaining'] ? 1 : 0, false );
+					$this->close_stale_portal_sync_logs();
+					$this->compact_portal_sync_history();
+				}
 				if ( is_wp_error( $purge ) ) {
 					$args['portal-error'] = rawurlencode( $purge->get_error_message() );
 				} else {
@@ -25564,6 +25601,9 @@ class AJForms_Admin {
 		$settings     = $this->get_portal_sync_settings();
 		$jobs         = $this->get_portal_sync_jobs();
 		$frequencies  = $this->get_portal_sync_frequency_labels();
+		if ( $this->is_portal_sync_owner() ) {
+			$this->close_stale_portal_sync_logs(); // stuck "Running" rows become "Interrupted"
+		}
 		$logs         = $pdb->get_results( "SELECT * FROM {$this->get_portal_sync_logs_table()} ORDER BY started_at DESC, id DESC LIMIT 200" );
 		$last_run     = get_option( 'ajcore_portal_sync_last_run', '' );
 		$reconciliation = $this->get_portal_sync_reconciliation();
@@ -25845,7 +25885,7 @@ class AJForms_Admin {
 			foreach ( (array) $logs as $log ) {
 				$run_id = '' !== (string) $log->run_key ? (string) $log->run_key : 'log-' . (int) $log->id;
 				if ( ! isset( $sync_runs[ $run_id ] ) ) {
-					$sync_runs[ $run_id ] = array( 'key' => $run_id, 'jobs' => array(), 'source' => (string) $log->source, 'started' => '', 'finished' => '', 'records' => 0, 'failed' => 0, 'running' => 0, 'open' => false );
+					$sync_runs[ $run_id ] = array( 'key' => $run_id, 'jobs' => array(), 'source' => (string) $log->source, 'started' => '', 'finished' => '', 'records' => 0, 'failed' => 0, 'running' => 0, 'interrupted' => 0, 'open' => false );
 				}
 				$run = &$sync_runs[ $run_id ];
 				array_unshift( $run['jobs'], $log ); // oldest job first = run order
@@ -25858,6 +25898,10 @@ class AJForms_Admin {
 				}
 				if ( 'failed' === $log->status ) {
 					$run['failed']++;
+					$log_decoded = $this->decode_portal_sync_message( $log->message );
+					if ( ! empty( $log_decoded['stats']['interrupted'] ) ) {
+						$run['interrupted'] = 1;
+					}
 				} elseif ( 'started' === $log->status ) {
 					$run['running']++;
 				}
@@ -25893,6 +25937,9 @@ class AJForms_Admin {
 							<?php
 							if ( $run['running'] ) {
 								$run_status = __( 'Running', 'ajforms' );
+								$run_class  = 'off';
+							} elseif ( $run['interrupted'] ) {
+								$run_status = __( 'Interrupted', 'ajforms' );
 								$run_class  = 'off';
 							} elseif ( $run['failed'] ) {
 								$run_status = sprintf( __( 'Failed (%1$d of %2$d)', 'ajforms' ), $run['failed'], count( $run['jobs'] ) );
