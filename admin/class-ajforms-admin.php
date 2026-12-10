@@ -25850,24 +25850,10 @@ class AJForms_Admin {
 		// Live-ish history: while a job from the last 30 minutes is still 'started', reload every
 		// 10s so the table reaches its final state on its own. Right after "Sync now" the cron
 		// event may not have written a row yet, so reload once more (dropping the flag so it stops).
-		// $sync_running / $sync_just_queued are set at the top of this view (the Sync Center button uses them).
+		// $sync_running / $sync_just_queued are set at the top of this view; no auto-refresh (reload to update).
 		?>
-		<?php if ( $sync_running || $sync_just_queued ) : ?>
-		<script>
-		// Stop auto-refreshing once the user submits a form or follows a link: a reload mid-request
-		// (e.g. a 20s log cleanup) would drop its response.
-		var ajcSyncRefresh = setTimeout(function () {
-			var u = new URL(window.location.href);
-			u.searchParams.delete('portal-sync-queued');
-			try { sessionStorage.setItem('ajcSync:scroll', String(window.scrollY)); } catch (e) {}
-			window.location.replace(u.toString());
-		}, <?php echo $sync_running ? 10000 : 5000; ?>);
-		document.addEventListener('submit', function () { clearTimeout(ajcSyncRefresh); }, true);
-		document.addEventListener('click', function (e) { if (e.target.closest && e.target.closest('a[href],button[type="submit"]')) { clearTimeout(ajcSyncRefresh); } }, true);
-		</script>
-		<?php endif; ?>
 		<details class="ajforms-settings-card" data-ajc-persist="history">
-			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— running, refreshes every 10s', 'ajforms' ); ?></span><?php endif; ?></h3>
+			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— sync running', 'ajforms' ); ?></span><?php endif; ?></h3>
 				<?php
 				$history_bits = array(
 					sprintf( _n( '%s run', '%s runs', $sync_storage['runs'], 'ajforms' ), number_format_i18n( $sync_storage['runs'] ) ) . ( $sync_storage['failed'] ? ' (' . sprintf( __( '%s failed', 'ajforms' ), number_format_i18n( $sync_storage['failed'] ) ) . ')' : '' ),
@@ -26136,7 +26122,7 @@ class AJForms_Admin {
 					window.history.replaceState( null, '', url.toString() );
 				}
 			} catch ( e ) {}
-			// The page reloads every 10s while a sync runs; keep expanded sections and scroll position.
+			// Remember which sections are expanded across reloads.
 			var store;
 			try { store = window.sessionStorage; } catch ( e ) { return; }
 			document.querySelectorAll( 'details[data-ajc-persist]' ).forEach( function ( d ) {
@@ -26145,11 +26131,6 @@ class AJForms_Admin {
 				if ( '1' === saved ) { d.open = true; } else if ( '0' === saved && ! d.hasAttribute( 'open' ) ) { d.open = false; }
 				d.addEventListener( 'toggle', function () { store.setItem( key, d.open ? '1' : '0' ); } );
 			} );
-			var y = store.getItem( 'ajcSync:scroll' );
-			if ( null !== y ) {
-				store.removeItem( 'ajcSync:scroll' );
-				window.scrollTo( 0, parseInt( y, 10 ) || 0 );
-			}
 		} )();
 		</script>
 		<?php
