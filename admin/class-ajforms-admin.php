@@ -3782,11 +3782,40 @@ class AJForms_Admin {
 		return $total;
 	}
 
+	/** Plain name for a Stripe object from its ID prefix (cus_ → Customer, in_ → Invoice, …). */
+	private function get_stripe_object_label( $id ) {
+		$map = array( 'cus_' => 'Customer', 'sub_' => 'Subscription', 'in_' => 'Invoice', 'ch_' => 'Charge', 'cs_' => 'Checkout', 'pi_' => 'Payment', 're_' => 'Refund', 'prod_' => 'Product', 'price_' => 'Price', 'evt_' => 'Event', 'ii_' => 'Invoice item' );
+		foreach ( $map as $prefix => $label ) {
+			if ( 0 === strpos( (string) $id, $prefix ) ) {
+				return $label;
+			}
+		}
+		return '';
+	}
+
+	/** Job name => records read for one run's sync_logs rows (compacted runs keep them in stats.jobs). */
+	private function get_portal_sync_run_job_counts( $rows ) {
+		$counts = array();
+		foreach ( (array) $rows as $row ) {
+			if ( 'all' === $row->job_name ) {
+				$decoded = $this->decode_portal_sync_message( $row->message );
+				foreach ( (array) ( isset( $decoded['stats']['jobs'] ) ? $decoded['stats']['jobs'] : array() ) as $job => $count ) {
+					$counts[ sanitize_key( (string) $job ) ] = absint( $count );
+				}
+			} else {
+				$counts[ (string) $row->job_name ] = absint( $row->records_synced );
+			}
+		}
+		return $counts;
+	}
+
 	/**
-	 * A run that added nothing and failed nothing is identical to the no-change run before it, so
-	 * fold the previous one in: delete its rows and carry its repeat count and start time onto
-	 * this run's first job row (stats.repeats / stats.since). History then shows
-	 * "No changes × N since …" instead of N identical rows.
+	 * A run that added nothing and failed nothing carries no information beyond "sync ran", so:
+	 *  1. fold every consecutive no-change run before it into it (repeat count + earliest start), and
+	 *  2. store it as ONE sync_logs row (job_name 'all', per-job counts in stats.jobs) instead of
+	 *     one row per job.
+	 * History then shows "No changes × N since …". Runs with log entries (inserts, failures, late
+	 * fees) are never touched.
 	 */
 	private function collapse_unchanged_portal_sync_run( $run_key ) {
 		$pdb   = $this->get_pdb();
@@ -3797,41 +3826,81 @@ class AJForms_Admin {
 		}
 
 		$current = $pdb->get_results( $pdb->prepare( "SELECT * FROM `{$logs}` WHERE run_key = %s ORDER BY id ASC", $run_key ) );
-		$prev_key = (string) $pdb->get_var( $pdb->prepare( "SELECT run_key FROM `{$logs}` WHERE run_key <> %s AND run_key <> '' ORDER BY id DESC LIMIT 1", $run_key ) );
-		if ( empty( $current ) || '' === $prev_key ) {
+		if ( empty( $current ) ) {
 			return;
 		}
-		$previous = $pdb->get_results( $pdb->prepare( "SELECT * FROM `{$logs}` WHERE run_key = %s ORDER BY id ASC", $prev_key ) );
+		$cur_ids = array_map( 'intval', wp_list_pluck( $current, 'id' ) );
+		if ( absint( $pdb->get_var( 'SELECT COUNT(*) FROM `' . $items . '` WHERE log_id IN (' . implode( ',', $cur_ids ) . ')' ) ) > 0 ) {
+			return; // something worth keeping was logged (e.g. a late fee)
+		}
 
-		// Only fold a finished, fully successful, no-change run with the same jobs.
-		$prev_jobs = wp_list_pluck( $previous, 'job_name' );
-		$cur_jobs  = wp_list_pluck( $current, 'job_name' );
-		sort( $prev_jobs );
-		sort( $cur_jobs );
-		if ( $prev_jobs !== $cur_jobs ) {
-			return;
+		$job_counts = $this->get_portal_sync_run_job_counts( $current );
+		$job_set    = array_keys( $job_counts );
+		sort( $job_set );
+		$first    = $this->decode_portal_sync_message( $current[0]->message );
+		$repeats  = max( 1, absint( isset( $first['stats']['repeats'] ) ? $first['stats']['repeats'] : 1 ) );
+		$since    = ! empty( $first['stats']['since'] ) ? (string) $first['stats']['since'] : (string) $current[0]->started_at;
+		$finished = '';
+		$updated  = 0;
+		foreach ( $current as $row ) {
+			$finished = max( $finished, (string) $row->finished_at );
 		}
-		foreach ( $previous as $row ) {
-			if ( 'success' !== $row->status ) {
-				return;
+		$updated = $this->get_portal_sync_run_stat( $current, 'updated' );
+
+		// 1. Walk back through consecutive no-change runs with the same jobs.
+		for ( $guard = 0; $guard < 500; $guard++ ) {
+			$prev_key = (string) $pdb->get_var( $pdb->prepare( "SELECT run_key FROM `{$logs}` WHERE run_key <> %s AND run_key <> '' AND id < %d ORDER BY id DESC LIMIT 1", $run_key, min( $cur_ids ) ) );
+			if ( '' === $prev_key ) {
+				break;
 			}
-		}
-		if ( $this->get_portal_sync_run_stat( $previous, 'inserted' ) + $this->get_portal_sync_run_stat( $previous, 'failed' ) > 0 ) {
-			return;
+			$previous = $pdb->get_results( $pdb->prepare( "SELECT * FROM `{$logs}` WHERE run_key = %s ORDER BY id ASC", $prev_key ) );
+			$prev_set = array_keys( $this->get_portal_sync_run_job_counts( $previous ) );
+			sort( $prev_set );
+			if ( empty( $previous ) || $prev_set !== $job_set ) {
+				break;
+			}
+			foreach ( $previous as $row ) {
+				if ( 'success' !== $row->status ) {
+					break 2;
+				}
+			}
+			if ( $this->get_portal_sync_run_stat( $previous, 'inserted' ) + $this->get_portal_sync_run_stat( $previous, 'failed' ) > 0 ) {
+				break;
+			}
+			$in = implode( ',', array_map( 'intval', wp_list_pluck( $previous, 'id' ) ) );
+			if ( absint( $pdb->get_var( "SELECT COUNT(*) FROM `{$items}` WHERE log_id IN ({$in})" ) ) > 0 ) {
+				break;
+			}
+
+			$prev_first = $this->decode_portal_sync_message( $previous[0]->message );
+			$repeats   += max( 1, absint( isset( $prev_first['stats']['repeats'] ) ? $prev_first['stats']['repeats'] : 1 ) );
+			$since      = ! empty( $prev_first['stats']['since'] ) ? (string) $prev_first['stats']['since'] : (string) $previous[0]->started_at;
+			$pdb->query( "DELETE FROM `{$logs}` WHERE id IN ({$in})" );
 		}
 
-		$prev_first   = $this->decode_portal_sync_message( $previous[0]->message );
-		$repeats      = max( 1, absint( isset( $prev_first['stats']['repeats'] ) ? $prev_first['stats']['repeats'] : 1 ) ) + 1;
-		$since        = ! empty( $prev_first['stats']['since'] ) ? (string) $prev_first['stats']['since'] : (string) $previous[0]->started_at;
-		$first        = $this->decode_portal_sync_message( $current[0]->message );
-		$first['stats']['repeats'] = $repeats;
-		$first['stats']['since']   = $since;
-		$pdb->update( $logs, array( 'message' => wp_json_encode( $first ) ), array( 'id' => (int) $current[0]->id ), array( '%s' ), array( '%d' ) );
-
-		$prev_ids = array_map( 'intval', wp_list_pluck( $previous, 'id' ) );
-		$in       = implode( ',', $prev_ids );
-		$pdb->query( "DELETE FROM `{$items}` WHERE log_id IN ({$in})" );
-		$pdb->query( "DELETE FROM `{$logs}` WHERE id IN ({$in})" );
+		// 2. Store this run as one row.
+		$total   = array_sum( $job_counts );
+		$message = array(
+			'summary' => sprintf( __( 'No changes. %d records read.', 'ajforms' ), $total ),
+			'stats'   => array(
+				'inserted' => 0,
+				'updated'  => $updated,
+				'failed'   => 0,
+				'jobs'     => $job_counts,
+				'repeats'  => $repeats,
+				'since'    => $since,
+			),
+		);
+		$pdb->update(
+			$logs,
+			array( 'job_name' => 'all', 'records_synced' => $total, 'message' => wp_json_encode( $message ), 'finished_at' => '' !== $finished ? $finished : current_time( 'mysql' ) ),
+			array( 'id' => (int) $current[0]->id ),
+			array( '%s', '%d', '%s', '%s' ),
+			array( '%d' )
+		);
+		if ( count( $cur_ids ) > 1 ) {
+			$pdb->query( 'DELETE FROM `' . $logs . '` WHERE id IN (' . implode( ',', array_slice( $cur_ids, 1 ) ) . ')' );
+		}
 	}
 
 	/** Daily purge, run after a sync finishes. */
@@ -25500,6 +25569,23 @@ class AJForms_Admin {
 		$reconciliation = $this->get_portal_sync_reconciliation();
 		$open_log_id  = isset( $_GET['sync_log_id'] ) ? absint( wp_unslash( $_GET['sync_log_id'] ) ) : 0;
 		$open_log_items = $open_log_id ? $pdb->get_results( $pdb->prepare( "SELECT * FROM {$this->get_portal_sync_log_items_table()} WHERE log_id = %d ORDER BY id ASC LIMIT 500", $open_log_id ) ) : array();
+		// New = distinct Stripe records inserted per run. Transactions are written to the cache AND the
+		// ledger, each logging an insert, so count record IDs, not entries.
+		$run_new_counts = array();
+		foreach ( (array) $pdb->get_results( "SELECT l.run_key, COUNT(DISTINCT i.record_id) AS n FROM {$this->get_portal_sync_log_items_table()} i JOIN {$this->get_portal_sync_logs_table()} l ON l.id = i.log_id WHERE i.action = 'inserted' GROUP BY l.run_key" ) as $row ) {
+			$run_new_counts[ (string) $row->run_key ] = absint( $row->n );
+		}
+		// "New" link: every log entry of one run, across its jobs.
+		$open_run_key   = isset( $_GET['sync_run'] ) ? sanitize_text_field( wp_unslash( $_GET['sync_run'] ) ) : '';
+		$open_run_items = array();
+		if ( '' !== $open_run_key ) {
+			$open_run_items = $pdb->get_results(
+				$pdb->prepare(
+					"SELECT i.*, l.job_name AS log_job FROM {$this->get_portal_sync_log_items_table()} i JOIN {$this->get_portal_sync_logs_table()} l ON l.id = i.log_id WHERE l.run_key = %s ORDER BY i.id ASC LIMIT 1000",
+					$open_run_key
+				)
+			);
+		}
 		$sync_url     = wp_nonce_url( add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync', 'portal_action' => 'sync_all' ), admin_url( 'admin.php' ) ), 'ajcore_portal_sync_all' );
 		$reset_plan   = $this->get_portal_master_reset_plan();
 		$backup_file  = isset( $_GET['portal-backup-file'] ) ? sanitize_file_name( wp_unslash( $_GET['portal-backup-file'] ) ) : '';
@@ -25745,7 +25831,7 @@ class AJForms_Admin {
 			foreach ( (array) $logs as $log ) {
 				$run_id = '' !== (string) $log->run_key ? (string) $log->run_key : 'log-' . (int) $log->id;
 				if ( ! isset( $sync_runs[ $run_id ] ) ) {
-					$sync_runs[ $run_id ] = array( 'jobs' => array(), 'source' => (string) $log->source, 'started' => '', 'finished' => '', 'records' => 0, 'failed' => 0, 'running' => 0, 'open' => false );
+					$sync_runs[ $run_id ] = array( 'key' => $run_id, 'jobs' => array(), 'source' => (string) $log->source, 'started' => '', 'finished' => '', 'records' => 0, 'failed' => 0, 'running' => 0, 'open' => false );
 				}
 				$run = &$sync_runs[ $run_id ];
 				array_unshift( $run['jobs'], $log ); // oldest job first = run order
@@ -25785,7 +25871,8 @@ class AJForms_Admin {
 					<?php else : ?>
 						<?php foreach ( $sync_runs as $run ) : ?>
 							<?php
-							$run_new     = $this->get_portal_sync_run_stat( $run['jobs'], 'inserted' );
+							// Entries may already be cleaned up; then fall back to the run's own insert count.
+							$run_new     = isset( $run_new_counts[ $run['key'] ] ) ? $run_new_counts[ $run['key'] ] : $this->get_portal_sync_run_stat( $run['jobs'], 'inserted' );
 							$run_first   = $this->decode_portal_sync_message( $run['jobs'][0]->message );
 							$run_repeats = absint( isset( $run_first['stats']['repeats'] ) ? $run_first['stats']['repeats'] : 1 );
 							?>
@@ -25811,7 +25898,12 @@ class AJForms_Admin {
 										<summary style="cursor:pointer;">
 											<?php
 											$job_bits = array();
-											foreach ( $run['jobs'] as $job_log ) {
+											if ( 1 === count( $run['jobs'] ) && 'all' === $run['jobs'][0]->job_name ) {
+												foreach ( $this->get_portal_sync_run_job_counts( $run['jobs'] ) as $job_key_name => $job_count ) {
+													$job_bits[] = preg_replace( '/^Stripe\s+/', '', (string) ( isset( $jobs[ $job_key_name ] ) ? $jobs[ $job_key_name ] : $job_key_name ) ) . ' ' . number_format_i18n( $job_count );
+												}
+											}
+											foreach ( 'all' === $run['jobs'][0]->job_name ? array() : $run['jobs'] as $job_log ) {
 												$job_label  = isset( $jobs[ $job_log->job_name ] ) ? $jobs[ $job_log->job_name ] : $job_log->job_name;
 												$job_label  = preg_replace( '/^Stripe\s+/', '', (string) $job_label );
 												$job_bits[] = $job_label . ' ' . number_format_i18n( absint( $job_log->records_synced ) ) . ( 'success' === $job_log->status ? '' : ' (' . $job_log->status . ')' );
@@ -25827,7 +25919,7 @@ class AJForms_Admin {
 												<?php foreach ( $run['jobs'] as $job_log ) : ?>
 													<?php $decoded_message = $this->decode_portal_sync_message( $job_log->message ); ?>
 													<tr>
-														<td style="white-space:nowrap;"><strong><?php echo esc_html( isset( $jobs[ $job_log->job_name ] ) ? $jobs[ $job_log->job_name ] : $job_log->job_name ); ?></strong></td>
+														<td style="white-space:nowrap;"><strong><?php echo esc_html( isset( $jobs[ $job_log->job_name ] ) ? $jobs[ $job_log->job_name ] : ( 'all' === $job_log->job_name ? __( 'All jobs', 'ajforms' ) : $job_log->job_name ) ); ?></strong></td>
 														<td><span class="ajcore-status-pill <?php echo 'success' === $job_log->status ? '' : 'off'; ?>"><?php echo esc_html( ucfirst( (string) $job_log->status ) ); ?></span></td>
 														<td><?php echo esc_html( (string) $decoded_message['summary'] ); ?></td>
 														<td style="white-space:nowrap;"><a href="<?php echo esc_url( add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync', 'sync_log_id' => (int) $job_log->id ), admin_url( 'admin.php' ) ) ); ?>"><?php esc_html_e( 'Log entries', 'ajforms' ); ?></a></td>
@@ -25871,9 +25963,47 @@ class AJForms_Admin {
 									</details>
 								</td>
 								<td><?php echo esc_html( number_format_i18n( $run['records'] ) ); ?></td>
-								<td><?php echo $run_new ? '<strong>' . esc_html( number_format_i18n( $run_new ) ) . '</strong>' : '0'; ?></td>
+								<td>
+									<?php if ( $run_new ) : ?>
+										<a href="<?php echo esc_url( add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync', 'sync_run' => $run['key'] ), admin_url( 'admin.php' ) ) ); ?>" title="<?php esc_attr_e( 'Show the new records', 'ajforms' ); ?>"><strong><?php echo esc_html( number_format_i18n( $run_new ) ); ?></strong></a>
+									<?php else : ?>0<?php endif; ?>
+								</td>
 								<td><?php echo esc_html( null === $run_took ? '—' : ( $run_took < 60 ? sprintf( __( '%ds', 'ajforms' ), $run_took ) : sprintf( __( '%1$dm %2$ds', 'ajforms' ), floor( $run_took / 60 ), $run_took % 60 ) ) ); ?></td>
 							</tr>
+							<?php if ( '' !== $open_run_key && $open_run_key === $run['key'] ) : ?>
+								<tr>
+									<td colspan="7">
+										<table class="widefat striped">
+											<thead><tr><th><?php esc_html_e( 'What', 'ajforms' ); ?></th><th><?php esc_html_e( 'Stripe ID', 'ajforms' ); ?></th><th><?php esc_html_e( 'Customer', 'ajforms' ); ?></th><th><?php esc_html_e( 'Result', 'ajforms' ); ?></th><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th colspan="2"><?php esc_html_e( 'Message', 'ajforms' ); ?></th></tr></thead>
+											<tbody>
+												<?php if ( empty( $open_run_items ) ) : ?>
+													<tr><td colspan="7"><?php esc_html_e( 'No log entries for this run (they may have been cleaned up).', 'ajforms' ); ?></td></tr>
+												<?php else : ?>
+													<?php $seen_records = array(); ?>
+													<?php foreach ( $open_run_items as $item ) : ?>
+														<?php
+														$seen_key = $item->record_id . '|' . $item->action . '|' . $item->status;
+														if ( isset( $seen_records[ $seen_key ] ) ) {
+															continue; // same Stripe record logged by both cache and ledger
+														}
+														$seen_records[ $seen_key ] = true;
+														$item_label = $this->get_stripe_object_label( $item->record_id );
+														?>
+														<tr>
+															<td><strong><?php echo esc_html( '' !== $item_label ? $item_label : $item->record_type ); ?></strong></td>
+															<td><code><?php echo esc_html( $item->record_id ); ?></code></td>
+															<td><code><?php echo esc_html( $item->stripe_customer_id ); ?></code></td>
+															<td><?php echo esc_html( 'failed' === $item->status ? __( 'Failed', 'ajforms' ) : ucfirst( str_replace( '_', ' ', (string) $item->action ) ) ); ?></td>
+															<td><?php echo esc_html( preg_replace( '/^Stripe\s+/', '', (string) ( isset( $jobs[ $item->log_job ] ) ? $jobs[ $item->log_job ] : $item->log_job ) ) ); ?></td>
+															<td colspan="2"><?php echo esc_html( $item->message ); ?></td>
+														</tr>
+													<?php endforeach; ?>
+												<?php endif; ?>
+											</tbody>
+										</table>
+									</td>
+								</tr>
+							<?php endif; ?>
 						<?php endforeach; ?>
 					<?php endif; ?>
 				</tbody>
