@@ -25575,6 +25575,7 @@ class AJForms_Admin {
 		foreach ( (array) $pdb->get_results( "SELECT l.run_key, COUNT(DISTINCT i.record_id) AS n FROM {$this->get_portal_sync_log_items_table()} i JOIN {$this->get_portal_sync_logs_table()} l ON l.id = i.log_id WHERE i.action = 'inserted' GROUP BY l.run_key" ) as $row ) {
 			$run_new_counts[ (string) $row->run_key ] = absint( $row->n );
 		}
+		$sync_history_url = add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync' ), admin_url( 'admin.php' ) );
 		// "New" link: every log entry of one run, across its jobs.
 		$open_run_key   = isset( $_GET['sync_run'] ) ? sanitize_text_field( wp_unslash( $_GET['sync_run'] ) ) : '';
 		$open_run_items = array();
@@ -25903,7 +25904,14 @@ class AJForms_Admin {
 							$run_took = ( ! $run['running'] && '' !== $run['finished'] && '' !== $run['started'] ) ? max( 0, strtotime( $run['finished'] ) - strtotime( $run['started'] ) ) : null;
 							?>
 							<tr>
-								<td><?php echo esc_html( '' !== $run['started'] ? $this->format_site_datetime( $run['started'] ) : '-' ); ?></td>
+								<td>
+									<?php if ( $run_repeats > 1 && ! empty( $run_first['stats']['since'] ) ) : ?>
+										<?php echo esc_html( $this->format_site_datetime( (string) $run_first['stats']['since'] ) ); ?><br>→ <?php echo esc_html( $this->format_site_datetime( $run['started'] ) ); ?>
+										<br><span class="description"><?php echo esc_html( sprintf( __( '%d runs, no changes', 'ajforms' ), $run_repeats ) ); ?></span>
+									<?php else : ?>
+										<?php echo esc_html( '' !== $run['started'] ? $this->format_site_datetime( $run['started'] ) : '-' ); ?>
+									<?php endif; ?>
+								</td>
 								<td><?php echo esc_html( ucfirst( $run['source'] ) ); ?></td>
 								<td><span class="ajcore-status-pill <?php echo esc_attr( $run_class ); ?>"><?php echo esc_html( $run_status ); ?></span></td>
 								<td>
@@ -25923,9 +25931,6 @@ class AJForms_Admin {
 											}
 											echo esc_html( implode( ' · ', $job_bits ) );
 											?>
-											<?php if ( $run_repeats > 1 ) : ?>
-												<br><span class="description"><?php echo esc_html( sprintf( __( 'No changes × %1$d since %2$s', 'ajforms' ), $run_repeats, $this->format_site_datetime( (string) $run_first['stats']['since'] ) ) ); ?></span>
-											<?php endif; ?>
 										</summary>
 										<table class="widefat" style="margin-top:8px;">
 											<tbody>
@@ -25978,7 +25983,8 @@ class AJForms_Admin {
 								<td><?php echo esc_html( number_format_i18n( $run['records'] ) ); ?></td>
 								<td>
 									<?php if ( $run_new ) : ?>
-										<a href="<?php echo esc_url( add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync', 'sync_run' => $run['key'] ), admin_url( 'admin.php' ) ) ); ?>" title="<?php esc_attr_e( 'Show the new records', 'ajforms' ); ?>"><strong><?php echo esc_html( number_format_i18n( $run_new ) ); ?></strong></a>
+										<?php $run_is_open = ( $open_run_key === $run['key'] ); ?>
+										<a href="<?php echo esc_url( $run_is_open ? $sync_history_url : add_query_arg( 'sync_run', $run['key'], $sync_history_url ) ); ?>" title="<?php echo esc_attr( $run_is_open ? __( 'Hide the new records', 'ajforms' ) : __( 'Show the new records', 'ajforms' ) ); ?>"><strong><?php echo esc_html( number_format_i18n( $run_new ) ); ?></strong> <?php echo $run_is_open ? '▴' : '▾'; ?></a>
 									<?php else : ?>0<?php endif; ?>
 								</td>
 								<td><?php echo esc_html( null === $run_took ? '—' : ( $run_took < 60 ? sprintf( __( '%ds', 'ajforms' ), $run_took ) : sprintf( __( '%1$dm %2$ds', 'ajforms' ), floor( $run_took / 60 ), $run_took % 60 ) ) ); ?></td>
@@ -25986,6 +25992,7 @@ class AJForms_Admin {
 							<?php if ( '' !== $open_run_key && $open_run_key === $run['key'] ) : ?>
 								<tr>
 									<td colspan="7">
+										<div style="display:flex;justify-content:space-between;align-items:center;margin:0 0 6px;"><strong><?php echo esc_html( sprintf( _n( '%s new record', '%s new records', $run_new, 'ajforms' ), number_format_i18n( $run_new ) ) ); ?></strong><a href="<?php echo esc_url( $sync_history_url ); ?>"><?php esc_html_e( 'Hide ✕', 'ajforms' ); ?></a></div>
 										<table class="widefat striped">
 											<thead><tr><th><?php esc_html_e( 'What', 'ajforms' ); ?></th><th><?php esc_html_e( 'Stripe ID', 'ajforms' ); ?></th><th><?php esc_html_e( 'Customer', 'ajforms' ); ?></th><th><?php esc_html_e( 'Result', 'ajforms' ); ?></th><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th colspan="2"><?php esc_html_e( 'Message', 'ajforms' ); ?></th></tr></thead>
 											<tbody>
@@ -26067,6 +26074,16 @@ class AJForms_Admin {
 		<?php endif; ?>
 		<script>
 		( function () {
+			// Lists opened by a link (sync_run / sync_log_id) are one-off views: drop the parameter from
+			// the address bar so a refresh closes them instead of reopening them.
+			try {
+				var url = new URL( window.location.href );
+				if ( url.searchParams.has( 'sync_run' ) || url.searchParams.has( 'sync_log_id' ) ) {
+					url.searchParams.delete( 'sync_run' );
+					url.searchParams.delete( 'sync_log_id' );
+					window.history.replaceState( null, '', url.toString() );
+				}
+			} catch ( e ) {}
 			// The page reloads every 10s while a sync runs; keep expanded sections and scroll position.
 			var store;
 			try { store = window.sessionStorage; } catch ( e ) { return; }
