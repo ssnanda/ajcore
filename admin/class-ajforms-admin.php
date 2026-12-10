@@ -3717,6 +3717,7 @@ class AJForms_Admin {
 		if ( function_exists( 'set_time_limit' ) ) {
 			@set_time_limit( 300 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
 		}
+		ignore_user_abort( true ); // finish (and rebuild the table) even if the browser leaves the page
 
 		$result = array( 'deleted' => 0, 'remaining' => false, 'optimized' => false );
 
@@ -25853,12 +25854,16 @@ class AJForms_Admin {
 		?>
 		<?php if ( $sync_running || $sync_just_queued ) : ?>
 		<script>
-		setTimeout(function () {
+		// Stop auto-refreshing once the user submits a form or follows a link: a reload mid-request
+		// (e.g. a 20s log cleanup) would drop its response.
+		var ajcSyncRefresh = setTimeout(function () {
 			var u = new URL(window.location.href);
 			u.searchParams.delete('portal-sync-queued');
 			try { sessionStorage.setItem('ajcSync:scroll', String(window.scrollY)); } catch (e) {}
 			window.location.replace(u.toString());
 		}, <?php echo $sync_running ? 10000 : 5000; ?>);
+		document.addEventListener('submit', function () { clearTimeout(ajcSyncRefresh); }, true);
+		document.addEventListener('click', function (e) { if (e.target.closest && e.target.closest('a[href],button[type="submit"]')) { clearTimeout(ajcSyncRefresh); } }, true);
 		</script>
 		<?php endif; ?>
 		<details class="ajforms-settings-card" data-ajc-persist="history">
