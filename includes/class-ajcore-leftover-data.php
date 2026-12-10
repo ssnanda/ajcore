@@ -119,12 +119,16 @@ class AJCore_Leftover_Data {
 			'posts'      => array(),
 			'terms'      => 0,
 			'usermeta'   => $p['usermeta'] ? (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->usermeta} WHERE " . self::like_where( 'meta_key', $p['usermeta'] ) ) : 0,
-			'postmeta'   => $p['postmeta'] ? (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE " . self::like_where( 'meta_key', $p['postmeta'] ) ) : 0,
+			'postmeta'   => 0, // set below: only meta on posts that are NOT being deleted
 		);
+		$types = self::dead_post_types( $p );
+		if ( $p['postmeta'] ) {
+			$not_ours = $types ? " AND post_id NOT IN (SELECT ID FROM {$wpdb->posts} WHERE post_type IN (" . self::in_list( $types ) . '))' : '';
+			$inv['postmeta'] = (int) $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->postmeta} WHERE " . self::like_where( 'meta_key', $p['postmeta'] ) . $not_ours );
+		}
 		foreach ( self::tables( $p ) as $t ) {
 			$inv['tables'][ $t ] = (int) $wpdb->get_var( "SELECT COUNT(*) FROM `{$t}`" );
 		}
-		$types = self::dead_post_types( $p );
 		if ( $types ) {
 			foreach ( (array) $wpdb->get_results( "SELECT post_type, COUNT(*) AS n FROM {$wpdb->posts} WHERE post_type IN (" . self::in_list( $types ) . ') GROUP BY post_type ORDER BY n DESC' ) as $r ) {
 				$inv['posts'][ $r->post_type ] = (int) $r->n;
