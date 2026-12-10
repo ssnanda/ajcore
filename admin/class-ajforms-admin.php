@@ -3731,6 +3731,7 @@ class AJForms_Admin {
 			$running_since = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::PORTAL_SYNC_STALE_SECONDS );
 			$result['runs'] = absint( $pdb->get_var( $pdb->prepare( "SELECT COUNT(DISTINCT run_key) FROM `{$logs}` WHERE NOT ( status = 'started' AND started_at >= %s )", $running_since ) ) );
 			$pdb->query( $pdb->prepare( "DELETE FROM `{$logs}` WHERE NOT ( status = 'started' AND started_at >= %s )", $running_since ) );
+			$this->purge_local_sync_log_copy( $result, '' );
 			return $result;
 		}
 
@@ -3775,7 +3776,43 @@ class AJForms_Admin {
 			$result['optimized'] = false !== $pdb->query( "OPTIMIZE TABLE `{$items}`" );
 		}
 
+		$this->purge_local_sync_log_copy( $result, '' !== $cutoff ? $cutoff : null );
+
 		return $result;
+	}
+
+	/**
+	 * Sites on the shared portal DB still have the sync log tables in their own WordPress DB, left
+	 * from before the move (or written while the shared DB was unreachable). Clean that copy too.
+	 * $cutoff: '' = everything, a datetime = older than it, null = nothing (no retention set).
+	 */
+	private function purge_local_sync_log_copy( array &$result, $cutoff ) {
+		global $wpdb;
+		$pdb = $this->get_pdb();
+		if ( null === $cutoff || $pdb === $wpdb || ( ! empty( $pdb->dbname ) && $pdb->dbname === $wpdb->dbname && $pdb->prefix === $wpdb->prefix ) ) {
+			return;
+		}
+		$items = $wpdb->prefix . 'aj_portal_sync_log_items';
+		$logs  = $wpdb->prefix . 'aj_portal_sync_logs';
+		if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $items ) ) === $items ) {
+			if ( '' === $cutoff ) {
+				$result['deleted'] += absint( $wpdb->get_var( "SELECT COUNT(*) FROM `{$items}`" ) );
+				$wpdb->query( "TRUNCATE TABLE `{$items}`" );
+			} else {
+				$n = absint( $wpdb->query( $wpdb->prepare( "DELETE FROM `{$items}` WHERE created_at < %s", $cutoff ) ) );
+				$result['deleted'] += $n;
+				if ( $n ) {
+					$wpdb->query( "OPTIMIZE TABLE `{$items}`" );
+				}
+			}
+		}
+		if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $logs ) ) === $logs ) {
+			$where = '' === $cutoff ? "status <> 'started' OR started_at < %s" : "started_at < %s AND ( status <> 'started' OR started_at < %s )";
+			$old   = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - self::PORTAL_SYNC_STALE_SECONDS );
+			$args  = '' === $cutoff ? array( $old ) : array( $cutoff, $old );
+			$result['runs'] += absint( $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(DISTINCT run_key) FROM `{$logs}` WHERE {$where}", $args ) ) );
+			$wpdb->query( $wpdb->prepare( "DELETE FROM `{$logs}` WHERE {$where}", $args ) );
+		}
 	}
 
 	/** Sum of a run's job stats; $rows are sync_logs rows of one run. */
@@ -21750,6 +21787,104 @@ class AJForms_Admin {
 			array( 'aj_portal_reservation_resources', 'aj_portal_reservations', 'resource_key' ),
 		);
 
+		// Quick log cleanup (toolbar "Clean Up Logs"). Only append-only logs; business history
+		// (service request / lead status history) and the Gmail intake log (dedupes imports) are
+		// deliberately not here. logical table => [label, date column, extra WHERE].
+		$log_tables = array(
+			'sync'      => array( __( 'Stripe sync log', 'ajforms' ), array( 'aj_portal_sync_log_items' => array( 'created_at', '' ), 'aj_portal_sync_logs' => array( 'started_at', "status <> 'started'" ) ) ),
+			'events'    => array( __( 'Event log', 'ajforms' ), array( 'aj_portal_event_log' => array( 'created_at', '' ) ) ),
+			'email'     => array( __( 'Email log', 'ajforms' ), array( 'aj_portal_email_log' => array( 'created_at', '' ) ) ),
+			'visitors'  => array( __( 'Visitor log', 'ajforms' ), array( 'aj_portal_visitor_log' => array( 'started_at', '' ) ) ),
+			'webhooks'  => array( __( 'Stripe webhooks', 'ajforms' ), array( 'aj_portal_stripe_events' => array( 'first_seen_at', '' ) ) ),
+			'fin-runs'  => array( __( 'Finance sync runs', 'ajforms' ), array( 'aj_fin_sync_runs' => array( 'started_at', '' ) ) ),
+			'tel-runs'  => array( __( 'Telephony sync runs', 'ajforms' ), array( 'aj_tel_sync_runs' => array( 'started_at', '' ) ) ),
+		);
+		$log_cleanup_notice = '';
+		if ( isset( $_POST['ajcore_log_cleanup'] ) ) {
+			if ( ! current_user_can( 'manage_options' ) ) {
+				wp_die( esc_html__( 'Insufficient permissions.', 'ajforms' ) );
+			}
+			check_admin_referer( 'ajcore_log_cleanup', 'ajcore_log_cleanup_nonce' );
+			$which     = sanitize_key( wp_unslash( $_POST['ajcore_log_cleanup'] ) );
+			$keep_days = isset( $_POST['log_keep_days'] ) ? absint( $_POST['log_keep_days'] ) : 30;
+			update_option( 'ajcore_log_cleanup_keep_days', $keep_days, false );
+			$cutoff    = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - $keep_days * DAY_IN_SECONDS );
+			if ( function_exists( 'set_time_limit' ) ) {
+				@set_time_limit( 300 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			}
+			ignore_user_abort( true );
+			$started = microtime( true );
+			$deleted = 0;
+			$more    = false;
+			foreach ( $log_tables as $log_key => $log ) {
+				if ( 'all' !== $which && $log_key !== $which ) {
+					continue;
+				}
+				foreach ( $log[1] as $logical => $spec ) {
+					foreach ( $sources as $db ) {
+						$table = $db->prefix . $logical;
+						if ( $db->get_var( $db->prepare( 'SHOW TABLES LIKE %s', $table ) ) !== $table ) {
+							continue;
+						}
+						$where = $keep_days ? $db->prepare( "`{$spec[0]}` < %s", $cutoff ) : '1=1';
+						if ( '' !== $spec[1] ) {
+							$where .= ' AND ' . $spec[1];
+						}
+						$n = 0;
+						do {
+							$affected = $db->query( "DELETE FROM `{$table}` WHERE {$where} ORDER BY id ASC LIMIT 20000" ); // phpcs:ignore WordPress.DB.PreparedSQL
+							$n       += max( 0, (int) $affected );
+						} while ( $affected >= 20000 && microtime( true ) - $started < 25 );
+						$more     = $more || $affected >= 20000;
+						$deleted += $n;
+						if ( $n && $affected < 20000 ) {
+							$db->query( "OPTIMIZE TABLE `{$table}`" ); // give the space back
+						}
+					}
+				}
+			}
+			$log_cleanup_notice = sprintf( __( 'Deleted %s log rows.', 'ajforms' ), number_format_i18n( $deleted ) ) . ( $more ? ' ' . __( 'More remain: click again.', 'ajforms' ) : '' );
+		}
+		$log_keep_days = (int) get_option( 'ajcore_log_cleanup_keep_days', 30 );
+
+		// Sizes straight from information_schema (cheap): every table per database for the total,
+		// AJCore tables for the Size column. Aliased: MySQL 8 returns these column names uppercased.
+		$db_sizes    = array();
+		$table_bytes = array();
+		foreach ( $sources as $location => $db ) {
+			$database = ! empty( $db->dbname ) ? (string) $db->dbname : DB_NAME;
+			$suppress = $db->suppress_errors( true );
+			$db->query( 'SET SESSION information_schema_stats_expiry = 0' ); // MySQL 8 caches sizes for 24h
+			$db->suppress_errors( $suppress );
+			$size_rows = (array) $db->get_results( $db->prepare( 'SELECT table_name AS tbl, COALESCE(data_length,0) + COALESCE(index_length,0) AS bytes FROM information_schema.tables WHERE table_schema = %s', $database ) );
+			$total = 0;
+			$aj    = 0;
+			foreach ( $size_rows as $size_row ) {
+				$bytes = (float) $size_row->bytes;
+				$total += $bytes;
+				$table_bytes[ $database . '|' . $size_row->tbl ] = $bytes;
+				if ( 0 === strpos( (string) $size_row->tbl, $db->prefix . 'aj_' ) ) {
+					$aj += $bytes;
+				}
+			}
+			$db_sizes[ $location ] = array( 'database' => $database, 'total' => $total, 'aj' => $aj, 'tables' => count( $size_rows ) );
+		}
+		$log_stats = array();
+		foreach ( $log_tables as $log_key => $log ) {
+			$log_stats[ $log_key ] = array( 'rows' => 0, 'bytes' => 0 );
+			foreach ( array_keys( $log[1] ) as $logical ) {
+				foreach ( $sources as $db ) {
+					$database = ! empty( $db->dbname ) ? (string) $db->dbname : DB_NAME;
+					$table    = $db->prefix . $logical;
+					if ( ! isset( $table_bytes[ $database . '|' . $table ] ) ) {
+						continue;
+					}
+					$log_stats[ $log_key ]['bytes'] += $table_bytes[ $database . '|' . $table ];
+					$log_stats[ $log_key ]['rows']  += (int) $db->get_var( "SELECT COUNT(*) FROM `{$table}`" ); // phpcs:ignore WordPress.DB.PreparedSQL
+				}
+			}
+		}
+
 		foreach ( $sources as $location => $db ) {
 			$like = $db->esc_like( $db->prefix . 'aj_' ) . '%';
 			$found = $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $like ) );
@@ -21762,7 +21897,8 @@ class AJForms_Admin {
 					'logical_name' => (string) $logical_name,
 					'location'     => $location,
 					'database'     => $database,
-					'purpose'      => isset( $purposes[ $logical_name ] ) ? $purposes[ $logical_name ] : 'AJCore application data',
+					'purpose'      => isset( $purposes[ $logical_name ] ) ? $purposes[ $logical_name ] : '',
+					'bytes'        => isset( $table_bytes[ $table_key ] ) ? $table_bytes[ $table_key ] : null,
 					'stripe'       => in_array( $logical_name, $stripe_direct, true ) ? 'direct' : ( in_array( $logical_name, $stripe_derived, true ) ? 'derived' : '' ),
 					'row_count'    => array_key_exists( $table_key, $saved_counts ) ? absint( $saved_counts[ $table_key ] ) : null,
 				);
@@ -21839,9 +21975,25 @@ class AJForms_Admin {
 			$relationship_map[ $relationship[0] ][] = array( 'table' => $relationship[1], 'field' => $relationship[2], 'direction' => 'to' );
 			$relationship_map[ $relationship[1] ][] = array( 'table' => $relationship[0], 'field' => $relationship[2], 'direction' => 'from' );
 		}
+		// On a shared-DB site AJCore reads and writes the Shared Portal DB copy of a table; a local
+		// table with the same name is a leftover from before the move (or a fallback write while the
+		// shared DB was down) and is not used.
+		$shared_logical = array();
+		foreach ( $tables_by_key as $t ) {
+			if ( 'Shared Portal DB' === $t['location'] ) {
+				$shared_logical[ $t['logical_name'] ] = true;
+			}
+		}
 		$tables = array_values( $tables_by_key );
+		$unused_count = 0;
+		$unused_bytes = 0;
 		foreach ( $tables as &$table ) {
 			$table['relationships'] = isset( $relationship_map[ $table['logical_name'] ] ) ? $relationship_map[ $table['logical_name'] ] : array();
+			$table['unused']        = 'Local WordPress DB' === $table['location'] && isset( $shared_logical[ $table['logical_name'] ] );
+			if ( $table['unused'] ) {
+				++$unused_count;
+				$unused_bytes += (float) $table['bytes'];
+			}
 		}
 		unset( $table );
 		usort( $tables, function ( $a, $b ) { return strcmp( $a['logical_name'] . $a['location'], $b['logical_name'] . $b['location'] ); } );
@@ -21954,21 +22106,65 @@ class AJForms_Admin {
 		);
 		?>
 		<style>
-			.ajcore-schema-view-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:16px 0}.ajcore-schema-view-tabs .button.is-active{background:#0f172a!important;border-color:#0f172a!important;color:#fff!important}.ajcore-schema-view[hidden]{display:none}.ajcore-schema-map{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}.ajcore-schema-group{padding:18px;border:1px solid #dbe7f3;border-radius:18px;background:linear-gradient(145deg,#fff,#f8fafc)}.ajcore-schema-group h3{margin:0 0 5px!important}.ajcore-schema-group>p{min-height:42px;margin:0 0 12px;color:#64748b}.ajcore-schema-chips{display:flex;gap:7px;flex-wrap:wrap}.ajcore-schema-chip{padding:6px 9px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;color:#334155;font-family:monospace;font-size:12px;cursor:pointer}.ajcore-schema-chip:hover{border-color:#3157ff;color:#1d4ed8}.ajcore-schema-flow-list{display:grid;gap:14px}.ajcore-schema-flow-card{padding:18px;border:1px solid #dbe7f3;border-radius:18px;background:#fff}.ajcore-schema-flow-card h3{margin:0 0 4px!important}.ajcore-schema-flow-card>p{margin:0 0 14px;color:#64748b}.ajcore-schema-flow-steps{display:flex;align-items:stretch;gap:8px;overflow-x:auto;padding-bottom:4px}.ajcore-schema-flow-step{display:flex;align-items:center;min-width:180px;padding:12px;border:1px solid #c7d2fe;border-radius:13px;background:#eef2ff;color:#312e81;font-family:monospace;font-weight:800;overflow-wrap:anywhere}.ajcore-schema-flow-arrow{display:grid;place-items:center;color:#3157ff;font-size:22px;font-weight:900}.ajcore-schema-row-focus td{animation:ajcoreSchemaFocus 2.4s ease}@keyframes ajcoreSchemaFocus{0%,100%{background:inherit}20%,75%{background:#fef3c7}}.ajcore-schema-badge{display:inline-flex;align-items:center;border-radius:999px;padding:4px 9px;font-size:11px;font-weight:800}.ajcore-schema-direct{background:#e0e7ff;color:#3730a3}.ajcore-schema-derived{background:#fef3c7;color:#92400e}.ajcore-schema-local{background:#f1f5f9;color:#475569}.ajcore-schema-query{display:grid;grid-template-columns:170px minmax(280px,1fr) auto;gap:10px;margin:16px 0;padding:14px;border:1px solid #c7d2fe;border-radius:16px;background:#eef2ff}.ajcore-schema-query select,.ajcore-schema-query input{width:100%;min-height:42px}.ajcore-schema-filters{display:grid;grid-template-columns:minmax(220px,2fr) repeat(3,minmax(150px,1fr));gap:10px;margin:16px 0;padding:14px;border:1px solid #dbe7f3;border-radius:16px;background:#f8fafc}.ajcore-schema-filters input,.ajcore-schema-filters select{width:100%;min-height:40px}.ajcore-schema-actions{display:none;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:10px 12px;border:1px solid #bfdbfe;border-radius:14px;background:#eff6ff}.ajcore-schema-actions.is-visible{display:flex}.ajcore-schema-actions strong{margin-right:4px}.ajcore-schema-table code{white-space:nowrap}.ajcore-schema-table td{vertical-align:top!important}.ajcore-schema-related{display:flex;flex-direction:column;gap:5px;min-width:210px}.ajcore-schema-related code{white-space:normal}.ajcore-schema-empty{display:none;margin:14px 0 0;color:#64748b;font-weight:700}.ajcore-schema-result-modal[hidden]{display:none}.ajcore-schema-result-modal{position:fixed;inset:0;z-index:100110;display:grid;place-items:center;padding:24px;background:rgba(15,23,42,.5)}.ajcore-schema-result-dialog{display:flex;flex-direction:column;width:min(1800px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:hidden;border:1px solid #cbd5e1;border-radius:18px;background:#fff;box-shadow:0 28px 80px rgba(15,23,42,.3)}.ajcore-schema-result-head,.ajcore-schema-result-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:18px 22px;border-bottom:1px solid #e2e8f0}.ajcore-schema-result-head h2{margin:0!important;font-size:22px}.ajcore-schema-result-close{display:grid;place-items:center;width:38px;height:38px;padding:0;border:0;background:transparent;color:#64748b;font-size:30px;cursor:pointer}.ajcore-schema-result-body{overflow:auto;padding:20px 22px}.ajcore-schema-results-scroll{max-height:calc(100vh - 210px);overflow:auto;border:1px solid #dbe7f3;border-radius:14px}.ajcore-schema-result-body table{margin:0!important;border:0!important;border-radius:0!important}.ajcore-schema-result-body td{max-width:420px;white-space:normal;overflow-wrap:anywhere;vertical-align:top}.ajcore-schema-result-body td .ajcore-schema-cellval{display:block;max-height:160px;overflow:auto;white-space:pre-wrap}.ajcore-schema-result-body td.ajcore-schema-nowrap .ajcore-schema-cellval{white-space:pre}.ajcore-schema-resultbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px;color:#64748b;font-weight:700;font-size:13px}.ajcore-schema-result-foot{justify-content:flex-end;flex-wrap:wrap;gap:10px;border-top:1px solid #e2e8f0;border-bottom:0}.ajcore-schema-result-foot .button{min-height:44px;padding:8px 20px;font-size:14px;font-weight:700}.ajcore-schema-result-foot .ajcore-schema-copied{align-self:center;color:#15803d;font-weight:800;font-size:13px}@media(max-width:1000px){.ajcore-schema-filters{grid-template-columns:1fr 1fr}}@media(max-width:782px){.ajcore-schema-query,.ajcore-schema-filters{grid-template-columns:1fr}.ajcore-schema-table{display:block;overflow-x:auto}.ajcore-schema-result-modal{padding:10px}.ajcore-schema-result-dialog{width:calc(100vw - 20px);max-height:calc(100vh - 20px)}.ajcore-schema-flow-steps{flex-direction:column}.ajcore-schema-flow-arrow{transform:rotate(90deg)}}
+			.ajcore-schema-view-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.ajcore-schema-view-tabs .button.is-active{background:#0f172a!important;border-color:#0f172a!important;color:#fff!important}.ajcore-schema-view[hidden]{display:none}.ajcore-schema-map{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px}.ajcore-schema-group{padding:18px;border:1px solid #dbe7f3;border-radius:18px;background:linear-gradient(145deg,#fff,#f8fafc)}.ajcore-schema-group h3{margin:0 0 5px!important}.ajcore-schema-group>p{min-height:42px;margin:0 0 12px;color:#64748b}.ajcore-schema-chips{display:flex;gap:7px;flex-wrap:wrap}.ajcore-schema-chip{padding:6px 9px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;color:#334155;font-family:monospace;font-size:12px;cursor:pointer}.ajcore-schema-chip:hover{border-color:#3157ff;color:#1d4ed8}.ajcore-schema-flow-list{display:grid;gap:14px}.ajcore-schema-flow-card{padding:18px;border:1px solid #dbe7f3;border-radius:18px;background:#fff}.ajcore-schema-flow-card h3{margin:0 0 4px!important}.ajcore-schema-flow-card>p{margin:0 0 14px;color:#64748b}.ajcore-schema-flow-steps{display:flex;align-items:stretch;gap:8px;overflow-x:auto;padding-bottom:4px}.ajcore-schema-flow-step{display:flex;align-items:center;min-width:180px;padding:12px;border:1px solid #c7d2fe;border-radius:13px;background:#eef2ff;color:#312e81;font-family:monospace;font-weight:800;overflow-wrap:anywhere}.ajcore-schema-flow-arrow{display:grid;place-items:center;color:#3157ff;font-size:22px;font-weight:900}.ajcore-schema-row-focus td{animation:ajcoreSchemaFocus 2.4s ease}@keyframes ajcoreSchemaFocus{0%,100%{background:inherit}20%,75%{background:#fef3c7}}.ajcore-schema-badge{display:inline-flex;align-items:center;border-radius:999px;padding:4px 9px;font-size:11px;font-weight:800}.ajcore-schema-direct{background:#e0e7ff;color:#3730a3}.ajcore-schema-derived{background:#fef3c7;color:#92400e}.ajcore-schema-local{background:#f1f5f9;color:#475569}.ajcore-schema-query{display:grid;grid-template-columns:170px minmax(280px,1fr) auto;gap:8px;margin:10px 0;padding:10px;border:1px solid #c7d2fe;border-radius:16px;background:#eef2ff}.ajcore-schema-query select,.ajcore-schema-query input{width:100%;min-height:42px}.ajcore-schema-filters{display:grid;grid-template-columns:minmax(220px,2fr) repeat(3,minmax(150px,1fr));gap:8px;margin:10px 0;padding:8px;border:1px solid #dbe7f3;border-radius:16px;background:#f8fafc}.ajcore-schema-filters input,.ajcore-schema-filters select{width:100%;min-height:32px}.ajcore-schema-unused{background:#fee2e2!important;color:#b91c1c!important}.ajcore-schema-table tr.is-unused td{color:#9ca3af}.ajcore-schema-table tr.is-unused code{opacity:.6}.ajcore-log-cleanup{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:8px 0 0;padding:6px 8px;border:1px solid #fecaca;border-radius:10px;background:#fef2f2;font-size:12.5px}.ajcore-log-cleanup select{min-height:26px;font-size:12px;padding:0 22px 0 6px}.ajcore-log-btn{background:#dc2626!important;border-color:#b91c1c!important;color:#fff!important}.ajcore-log-btn span{opacity:.8;font-weight:400;margin-left:3px}.ajcore-log-btn.is-all{background:#7f1d1d!important}.ajcore-schema-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.ajcore-schema-toolbar .ajcore-schema-view-tabs{margin:0 0 0 8px;gap:4px}.ajcore-schema-toolbar-sep{width:1px;height:20px;background:#e5e7eb;margin:0 4px}.ajcore-schema-hide-empty{font-size:12.5px;font-weight:600;white-space:nowrap}.ajcore-schema-toolbar button:disabled{opacity:.45}.ajcore-schema-table th.is-sortable{cursor:pointer;user-select:none;white-space:nowrap}.ajcore-schema-table th.is-sortable:hover{color:#1d4ed8}.ajcore-sort-ind{font-size:10px;color:#1d4ed8}.ajcore-schema-query[hidden]{display:none}.ajcore-schema-actions{display:none!important;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:10px 12px;border:1px solid #bfdbfe;border-radius:14px;background:#eff6ff}.ajcore-schema-actions.is-visible{display:flex}.ajcore-schema-actions strong{margin-right:4px}.ajcore-schema-table code{white-space:nowrap}.ajcore-schema-table td{vertical-align:top!important}.ajcore-schema-related{display:flex;flex-direction:column;gap:5px;min-width:210px}.ajcore-schema-related code{white-space:normal}.ajcore-schema-empty{display:none;margin:14px 0 0;color:#64748b;font-weight:700}.ajcore-schema-result-modal[hidden]{display:none}.ajcore-schema-result-modal{position:fixed;inset:0;z-index:100110;display:grid;place-items:center;padding:24px;background:rgba(15,23,42,.5)}.ajcore-schema-result-dialog{display:flex;flex-direction:column;width:min(1800px,calc(100vw - 24px));max-height:calc(100vh - 24px);overflow:hidden;border:1px solid #cbd5e1;border-radius:18px;background:#fff;box-shadow:0 28px 80px rgba(15,23,42,.3)}.ajcore-schema-result-head,.ajcore-schema-result-foot{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:18px 22px;border-bottom:1px solid #e2e8f0}.ajcore-schema-result-head h2{margin:0!important;font-size:22px}.ajcore-schema-result-close{display:grid;place-items:center;width:38px;height:38px;padding:0;border:0;background:transparent;color:#64748b;font-size:30px;cursor:pointer}.ajcore-schema-result-body{overflow:auto;padding:20px 22px}.ajcore-schema-results-scroll{max-height:calc(100vh - 210px);overflow:auto;border:1px solid #dbe7f3;border-radius:14px}.ajcore-schema-result-body table{margin:0!important;border:0!important;border-radius:0!important}.ajcore-schema-result-body td{max-width:420px;white-space:normal;overflow-wrap:anywhere;vertical-align:top}.ajcore-schema-result-body td .ajcore-schema-cellval{display:block;max-height:160px;overflow:auto;white-space:pre-wrap}.ajcore-schema-result-body td.ajcore-schema-nowrap .ajcore-schema-cellval{white-space:pre}.ajcore-schema-resultbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 12px;color:#64748b;font-weight:700;font-size:13px}.ajcore-schema-result-foot{justify-content:flex-end;flex-wrap:wrap;gap:10px;border-top:1px solid #e2e8f0;border-bottom:0}.ajcore-schema-result-foot .button{min-height:44px;padding:8px 20px;font-size:14px;font-weight:700}.ajcore-schema-result-foot .ajcore-schema-copied{align-self:center;color:#15803d;font-weight:800;font-size:13px}@media(max-width:1000px){.ajcore-schema-filters{grid-template-columns:1fr 1fr}}@media(max-width:782px){.ajcore-schema-query,.ajcore-schema-filters{grid-template-columns:1fr}.ajcore-schema-table{display:block;overflow-x:auto}.ajcore-schema-result-modal{padding:10px}.ajcore-schema-result-dialog{width:calc(100vw - 20px);max-height:calc(100vh - 20px)}.ajcore-schema-flow-steps{flex-direction:column}.ajcore-schema-flow-arrow{transform:rotate(90deg)}}
 		</style>
 		<div class="ajforms-settings-card">
-			<div class="ajcore-section-head"><div><h2><?php esc_html_e( 'AJCore Database Inventory', 'ajforms' ); ?></h2><p><?php esc_html_e( 'One numbered row per physical table, with a concise purpose, saved row count, data source, and known relationships.', 'ajforms' ); ?></p></div><form method="post" style="margin:0;"><?php wp_nonce_field( 'ajcore_refresh_schema_counts', 'ajcore_schema_counts_nonce' ); ?><button type="submit" class="button" name="ajcore_refresh_schema_counts" value="1"><?php esc_html_e( 'Update Row Counts', 'ajforms' ); ?></button></form></div>
-			<?php if ( ! empty( $count_snapshot['updated_at'] ) ) : ?><p style="margin:-4px 0 12px;color:#64748b;"><?php echo esc_html( sprintf( __( 'Row-count snapshot last updated: %s', 'ajforms' ), $count_snapshot['updated_at'] ) ); ?></p><?php else : ?><div class="notice notice-info inline"><p><?php esc_html_e( 'Row counts have not been collected yet. Click Update Row Counts when you want to create the first snapshot.', 'ajforms' ); ?></p></div><?php endif; ?>
-			<p style="margin:-4px 0 12px;color:#64748b;"><?php echo esc_html( sprintf( __( 'Shareable schema file: %s', 'ajforms' ), 'config/ajcore-db-schema.json' ) ); ?></p>
+			<div class="ajcore-schema-toolbar">
+				<h2 style="margin:0;font-size:16px;"><?php esc_html_e( 'Database Inventory', 'ajforms' ); ?></h2>
+				<div class="ajcore-schema-view-tabs" role="tablist" aria-label="<?php esc_attr_e( 'Schema views', 'ajforms' ); ?>">
+					<button type="button" class="button button-small is-active" data-schema-view="inventory"><?php esc_html_e( 'Inventory', 'ajforms' ); ?></button>
+					<button type="button" class="button button-small" data-schema-view="map"><?php esc_html_e( 'System Map', 'ajforms' ); ?></button>
+					<button type="button" class="button button-small" data-schema-view="flows"><?php esc_html_e( 'Data Flows', 'ajforms' ); ?></button>
+				</div>
+				<span class="ajcore-schema-toolbar-sep"></span>
+				<strong id="ajcore-schema-selected-count" class="description"></strong>
+				<button type="submit" form="ajcore-schema-actions-form" class="button button-small button-primary" name="schema_inspect_action" value="preview" title="<?php esc_attr_e( 'Tick one table', 'ajforms' ); ?>"><?php esc_html_e( 'Preview 100 Rows', 'ajforms' ); ?></button>
+				<button type="submit" form="ajcore-schema-actions-form" class="button button-small" name="schema_inspect_action" value="describe" title="<?php esc_attr_e( 'Tick one table', 'ajforms' ); ?>"><?php esc_html_e( 'Columns', 'ajforms' ); ?></button>
+				<button type="submit" form="ajcore-schema-actions-form" class="button button-small" name="schema_inspect_action" value="indexes" title="<?php esc_attr_e( 'Tick one table', 'ajforms' ); ?>"><?php esc_html_e( 'Indexes', 'ajforms' ); ?></button>
+				<span class="ajcore-schema-toolbar-sep"></span>
+				<label class="ajcore-schema-hide-empty"><input type="checkbox" id="ajcore-schema-hide-empty" checked> <?php esc_html_e( 'Hide empty', 'ajforms' ); ?></label>
+				<button type="button" class="button button-small" id="ajcore-schema-toggle-sql"><?php esc_html_e( 'SQL Query', 'ajforms' ); ?></button>
+				<form method="post" style="margin:0 0 0 auto;"><?php wp_nonce_field( 'ajcore_refresh_schema_counts', 'ajcore_schema_counts_nonce' ); ?><button type="submit" class="button button-small" name="ajcore_refresh_schema_counts" value="1"><?php esc_html_e( 'Update Row Counts', 'ajforms' ); ?></button></form>
+			</div>
+			<p class="description" style="margin:6px 0 0;">
+				<?php foreach ( $db_sizes as $size_location => $size ) : ?>
+					<strong style="color:#111827;"><?php echo esc_html( preg_replace( '/ (WordPress |Portal )?DB$/', '', $size_location ) ); ?> <?php echo esc_html( size_format( $size['total'], 1 ) ); ?></strong>
+					<span title="<?php echo esc_attr( $size['database'] ); ?>">(<?php echo esc_html( sprintf( __( '%1$d tables, AJCore %2$s', 'ajforms' ), $size['tables'], size_format( $size['aj'], 1 ) ) ); ?>)</span> ·
+				<?php endforeach; ?>
+				<?php if ( $unused_count ) : ?><a href="#" id="ajcore-schema-show-unused" style="color:#b91c1c;font-weight:600;"><?php echo esc_html( sprintf( __( '%1$d unused local tables (%2$s)', 'ajforms' ), $unused_count, size_format( $unused_bytes, 1 ) ) ); ?></a> · <?php endif; ?>
+				<?php if ( ! empty( $count_snapshot['updated_at'] ) ) : ?><?php echo esc_html( sprintf( __( 'rows as of %s', 'ajforms' ), $count_snapshot['updated_at'] ) ); ?><?php else : ?><strong><?php esc_html_e( 'Rows not counted yet', 'ajforms' ); ?></strong><?php endif; ?>
+			</p>
+			<form method="post" class="ajcore-log-cleanup" onsubmit="var b=event.submitter;return window.confirm((b&&b.dataset.confirm)||'Delete these log rows?');">
+				<?php wp_nonce_field( 'ajcore_log_cleanup', 'ajcore_log_cleanup_nonce' ); ?>
+				<strong><?php esc_html_e( 'Clean Up Logs', 'ajforms' ); ?></strong>
+				<label><?php esc_html_e( 'keep last', 'ajforms' ); ?>
+					<select name="log_keep_days">
+						<?php foreach ( array( 1, 7, 30, 90, 0 ) as $kd ) : ?>
+							<option value="<?php echo (int) $kd; ?>" <?php selected( $log_keep_days, $kd ); ?>><?php echo $kd ? esc_html( sprintf( _n( '%d day', '%d days', $kd, 'ajforms' ), $kd ) ) : esc_html__( 'nothing (delete all)', 'ajforms' ); ?></option>
+						<?php endforeach; ?>
+					</select>
+				</label>
+				<?php $log_any = false; ?>
+				<?php foreach ( $log_tables as $log_key => $log ) : ?>
+					<?php
+					if ( ! $log_stats[ $log_key ]['rows'] ) {
+						continue;
+					}
+					$log_any = true;
+					?>
+					<button type="submit" class="button button-small ajcore-log-btn" name="ajcore_log_cleanup" value="<?php echo esc_attr( $log_key ); ?>" data-confirm="<?php echo esc_attr( sprintf( __( 'Delete %s rows older than the days kept?', 'ajforms' ), $log[0] ) ); ?>"><?php echo esc_html( $log[0] ); ?> <span><?php echo esc_html( number_format_i18n( $log_stats[ $log_key ]['rows'] ) . ' · ' . size_format( $log_stats[ $log_key ]['bytes'], 1 ) ); ?></span></button>
+				<?php endforeach; ?>
+				<?php if ( $log_any ) : ?>
+					<button type="submit" class="button button-small ajcore-log-btn is-all" name="ajcore_log_cleanup" value="all" data-confirm="<?php esc_attr_e( 'Delete rows older than the days kept from ALL logs listed?', 'ajforms' ); ?>"><?php esc_html_e( 'All logs', 'ajforms' ); ?></button>
+				<?php else : ?>
+					<span class="description"><?php esc_html_e( 'All logs are empty.', 'ajforms' ); ?></span>
+				<?php endif; ?>
+			</form>
+			<?php if ( '' !== $log_cleanup_notice ) : ?><div class="notice notice-success inline"><p><?php echo esc_html( $log_cleanup_notice ); ?></p></div><?php endif; ?>
 			<?php if ( $schema_counts_updated && ! $schema_export_error ) : ?><div class="notice notice-success inline"><p><?php esc_html_e( 'Row counts and the shareable JSON schema snapshot were updated.', 'ajforms' ); ?></p></div><?php endif; ?>
 			<?php if ( $schema_export_error ) : ?><div class="notice notice-warning inline"><p><?php echo esc_html( $schema_export_error ); ?></p></div><?php endif; ?>
-			<div class="ajcore-schema-view-tabs" role="tablist" aria-label="<?php esc_attr_e( 'Schema views', 'ajforms' ); ?>">
-				<button type="button" class="button is-active" data-schema-view="inventory"><?php esc_html_e( 'Inventory', 'ajforms' ); ?></button>
-				<button type="button" class="button" data-schema-view="map"><?php esc_html_e( 'System Map', 'ajforms' ); ?></button>
-				<button type="button" class="button" data-schema-view="flows"><?php esc_html_e( 'Data Flows', 'ajforms' ); ?></button>
-			</div>
 			<section class="ajcore-schema-view" data-schema-panel="inventory">
-			<form method="post" class="ajcore-schema-query">
+			<form method="post" class="ajcore-schema-query" id="ajcore-schema-sql" <?php echo '' === (string) $query_sql ? 'hidden' : ''; ?>>
 				<?php wp_nonce_field( 'ajcore_schema_inspect', 'ajcore_schema_inspect_nonce' ); ?><input type="hidden" name="ajcore_schema_inspect" value="1"><input type="hidden" name="schema_inspect_action" value="query">
 				<select name="schema_query_location" aria-label="<?php esc_attr_e( 'Query database', 'ajforms' ); ?>"><?php foreach ( array_keys( $sources ) as $location ) : ?><option value="<?php echo esc_attr( sanitize_title( $location ) ); ?>" <?php selected( $query_location, sanitize_title( $location ) ); ?>><?php echo esc_html( $location ); ?></option><?php endforeach; ?></select>
 				<input type="text" name="schema_query" value="<?php echo esc_attr( $query_sql ); ?>" placeholder="SELECT * FROM wp_aj_example LIMIT 25" required>
@@ -21978,21 +22174,17 @@ class AJForms_Admin {
 				<input type="search" id="ajcore-schema-search" placeholder="<?php esc_attr_e( 'Search table, purpose, or relationship…', 'ajforms' ); ?>">
 				<select id="ajcore-schema-location"><option value=""><?php esc_html_e( 'All databases', 'ajforms' ); ?></option><?php foreach ( array_keys( $sources ) as $location ) : ?><option value="<?php echo esc_attr( sanitize_title( $location ) ); ?>"><?php echo esc_html( $location ); ?></option><?php endforeach; ?></select>
 				<select id="ajcore-schema-source"><option value=""><?php esc_html_e( 'All data sources', 'ajforms' ); ?></option><option value="direct"><?php esc_html_e( 'Stripe direct', 'ajforms' ); ?></option><option value="derived"><?php esc_html_e( 'Stripe-derived', 'ajforms' ); ?></option><option value="ajcore"><?php esc_html_e( 'AJCore-managed', 'ajforms' ); ?></option></select>
-				<select id="ajcore-schema-rows"><option value=""><?php esc_html_e( 'Any row count', 'ajforms' ); ?></option><option value="populated"><?php esc_html_e( 'Has data', 'ajforms' ); ?></option><option value="empty"><?php esc_html_e( 'Empty tables', 'ajforms' ); ?></option><option value="unknown"><?php esc_html_e( 'Not counted', 'ajforms' ); ?></option></select>
+				<select id="ajcore-schema-rows"><option value=""><?php esc_html_e( 'Any row count', 'ajforms' ); ?></option><option value="populated"><?php esc_html_e( 'Has data', 'ajforms' ); ?></option><option value="empty"><?php esc_html_e( 'Empty tables', 'ajforms' ); ?></option><option value="unknown"><?php esc_html_e( 'Not counted', 'ajforms' ); ?></option><?php if ( $unused_count ) : ?><option value="unused"><?php echo esc_html( sprintf( __( 'Unused local copies (%d)', 'ajforms' ), $unused_count ) ); ?></option><?php endif; ?></select>
 			</div>
 			<p id="ajcore-schema-visible-count" style="margin:0 0 12px;color:#64748b;font-weight:800;"><?php echo esc_html( sprintf( __( 'Showing %1$d of %2$d physical tables', 'ajforms' ), count( $tables ), count( $tables ) ) ); ?></p>
 			<form method="post" id="ajcore-schema-actions-form" class="ajcore-schema-actions">
 				<?php wp_nonce_field( 'ajcore_schema_inspect', 'ajcore_schema_inspect_nonce' ); ?><input type="hidden" name="ajcore_schema_inspect" value="1">
-				<strong id="ajcore-schema-selected-count"></strong>
-				<button type="submit" class="button button-primary" name="schema_inspect_action" value="preview"><?php esc_html_e( 'Preview 100 Rows', 'ajforms' ); ?></button>
-				<button type="submit" class="button" name="schema_inspect_action" value="describe"><?php esc_html_e( 'Describe Columns', 'ajforms' ); ?></button>
-				<button type="submit" class="button" name="schema_inspect_action" value="indexes"><?php esc_html_e( 'Show Indexes', 'ajforms' ); ?></button>
 			</form>
-			<table class="widefat striped ajcore-schema-table" id="ajcore-schema-inventory"><thead><tr><th style="width:34px;"><input type="checkbox" id="ajcore-schema-check-all" aria-label="<?php esc_attr_e( 'Select all visible tables', 'ajforms' ); ?>"></th><th style="width:42px;">#</th><th>Table</th><th>Location</th><th>Rows</th><th>Purpose</th><th>Data source</th><th>Related tables</th></tr></thead><tbody>
+			<table class="widefat striped ajcore-schema-table" id="ajcore-schema-inventory"><thead><tr><th style="width:34px;"><input type="checkbox" id="ajcore-schema-check-all" aria-label="<?php esc_attr_e( 'Select all visible tables', 'ajforms' ); ?>"></th><th style="width:42px;" data-sort="num" class="is-sortable"># <span class="ajcore-sort-ind"></span></th><th data-sort="text" class="is-sortable">Table <span class="ajcore-sort-ind"></span></th><th data-sort="text" class="is-sortable">Location <span class="ajcore-sort-ind"></span></th><th data-sort="rows" class="is-sortable">Rows <span class="ajcore-sort-ind"></span></th><th data-sort="size" class="is-sortable">Size <span class="ajcore-sort-ind"></span></th><th data-sort="text" class="is-sortable">Purpose <span class="ajcore-sort-ind"></span></th><th data-sort="text" class="is-sortable">Data source <span class="ajcore-sort-ind"></span></th><th>Related tables</th></tr></thead><tbody>
 			<?php foreach ( $tables as $table_index => $table ) : ?>
-				<tr data-table-key="<?php echo esc_attr( $table['database'] . '|' . $table['full_name'] ); ?>" data-logical-name="<?php echo esc_attr( $table['logical_name'] ); ?>" data-location="<?php echo esc_attr( sanitize_title( $table['location'] ) ); ?>" data-source="<?php echo esc_attr( $table['stripe'] ? $table['stripe'] : 'ajcore' ); ?>" data-rows="<?php echo null === $table['row_count'] ? 'unknown' : esc_attr( $table['row_count'] ); ?>"><td><input type="checkbox" class="ajcore-schema-table-check" name="schema_tables[]" value="<?php echo esc_attr( $table['database'] . '|' . $table['full_name'] ); ?>" form="ajcore-schema-actions-form" <?php checked( in_array( $table['database'] . '|' . $table['full_name'], $selected, true ) ); ?>></td><td><?php echo esc_html( number_format_i18n( $table_index + 1 ) ); ?></td><td><code><?php echo esc_html( $table['full_name'] ); ?></code></td><td><strong><?php echo esc_html( $table['location'] ); ?></strong><br><small><code><?php echo esc_html( $table['database'] ); ?></code></small></td><td><strong><?php echo null === $table['row_count'] ? esc_html__( 'Not counted', 'ajforms' ) : esc_html( number_format_i18n( $table['row_count'] ) ); ?></strong></td><td><?php echo esc_html( $table['purpose'] ); ?></td><td><?php if ( 'direct' === $table['stripe'] ) : ?><span class="ajcore-schema-badge ajcore-schema-direct">Stripe direct</span><?php elseif ( 'derived' === $table['stripe'] ) : ?><span class="ajcore-schema-badge ajcore-schema-derived">Stripe-derived</span><?php else : ?><span class="ajcore-schema-badge ajcore-schema-local">AJCore-managed</span><?php endif; ?></td><td><div class="ajcore-schema-related"><?php foreach ( $table['relationships'] as $related ) : ?><span><?php echo 'to' === $related['direction'] ? '→' : '←'; ?> <code><?php echo esc_html( $related['table'] ); ?></code><small> via <?php echo esc_html( $related['field'] ); ?></small></span><?php endforeach; ?><?php if ( empty( $table['relationships'] ) ) : ?><span>—</span><?php endif; ?></div></td></tr>
+				<tr data-table-key="<?php echo esc_attr( $table['database'] . '|' . $table['full_name'] ); ?>" data-logical-name="<?php echo esc_attr( $table['logical_name'] ); ?>" data-location="<?php echo esc_attr( sanitize_title( $table['location'] ) ); ?>" data-source="<?php echo esc_attr( $table['stripe'] ? $table['stripe'] : 'ajcore' ); ?>" data-rows="<?php echo null === $table['row_count'] ? 'unknown' : esc_attr( $table['row_count'] ); ?>" data-size="<?php echo esc_attr( null === $table['bytes'] ? -1 : (int) $table['bytes'] ); ?>" data-unused="<?php echo $table['unused'] ? '1' : '0'; ?>"<?php echo $table['unused'] ? ' class="is-unused"' : ''; ?>><td><input type="checkbox" class="ajcore-schema-table-check" name="schema_tables[]" value="<?php echo esc_attr( $table['database'] . '|' . $table['full_name'] ); ?>" form="ajcore-schema-actions-form" <?php checked( in_array( $table['database'] . '|' . $table['full_name'], $selected, true ) ); ?>></td><td><?php echo esc_html( number_format_i18n( $table_index + 1 ) ); ?></td><td><code><?php echo esc_html( $table['full_name'] ); ?></code></td><td title="<?php echo esc_attr( $table['database'] ); ?>"><?php echo esc_html( preg_replace( '/ (WordPress |Portal )?DB$/', '', $table['location'] ) ); ?><?php if ( $table['unused'] ) : ?> <span class="ajcore-schema-badge ajcore-schema-unused" title="<?php esc_attr_e( 'Not used: this site reads and writes the Shared DB copy of this table. This local copy is left over from before the shared DB (or a write while it was unreachable).', 'ajforms' ); ?>"><?php esc_html_e( 'Not used', 'ajforms' ); ?></span><?php endif; ?></td><td style="text-align:right;"><strong><?php echo null === $table['row_count'] ? '—' : esc_html( number_format_i18n( $table['row_count'] ) ); ?></strong></td><td style="text-align:right;white-space:nowrap;"><?php echo null === $table['bytes'] ? '—' : esc_html( size_format( $table['bytes'], $table['bytes'] >= MB_IN_BYTES ? 1 : 0 ) ); ?></td><td><?php echo esc_html( $table['purpose'] ); ?></td><td><?php if ( 'direct' === $table['stripe'] ) : ?><span class="ajcore-schema-badge ajcore-schema-direct">Stripe</span><?php elseif ( 'derived' === $table['stripe'] ) : ?><span class="ajcore-schema-badge ajcore-schema-derived">From Stripe</span><?php endif; ?></td><td><div class="ajcore-schema-related"><?php foreach ( $table['relationships'] as $related ) : ?><span><?php echo 'to' === $related['direction'] ? '→' : '←'; ?> <code><?php echo esc_html( $related['table'] ); ?></code><small> via <?php echo esc_html( $related['field'] ); ?></small></span><?php endforeach; ?></div></td></tr>
 			<?php endforeach; ?>
-			<?php if ( empty( $tables ) ) : ?><tr><td colspan="8"><?php esc_html_e( 'No AJCore tables were found.', 'ajforms' ); ?></td></tr><?php endif; ?>
+			<?php if ( empty( $tables ) ) : ?><tr><td colspan="9"><?php esc_html_e( 'No AJCore tables were found.', 'ajforms' ); ?></td></tr><?php endif; ?>
 			</tbody></table>
 			<p class="ajcore-schema-empty" id="ajcore-schema-empty"><?php esc_html_e( 'No tables match the selected filters.', 'ajforms' ); ?></p>
 			</section>
@@ -22014,17 +22206,29 @@ class AJForms_Admin {
 			if(!inventory){return;}
 			var search=document.getElementById('ajcore-schema-search'),location=document.getElementById('ajcore-schema-location'),source=document.getElementById('ajcore-schema-source'),rows=document.getElementById('ajcore-schema-rows'),empty=document.getElementById('ajcore-schema-empty'),visibleCount=document.getElementById('ajcore-schema-visible-count');
 			var entries=Array.prototype.slice.call(inventory.querySelectorAll('tbody tr[data-location]'));
-			var checks=Array.prototype.slice.call(inventory.querySelectorAll('.ajcore-schema-table-check')),checkAll=document.getElementById('ajcore-schema-check-all'),actionBar=document.getElementById('ajcore-schema-actions-form'),selectedCount=document.getElementById('ajcore-schema-selected-count'),actionButtons=Array.prototype.slice.call(actionBar.querySelectorAll('button'));
-			function updateActions(){var count=checks.filter(function(check){return check.checked;}).length;actionBar.classList.toggle('is-visible',count>0);selectedCount.textContent=count+' selected — choose one table';actionButtons.forEach(function(button){button.disabled=count!==1;});}
-			function filter(){var query=(search.value||'').toLowerCase(),visible=0;entries.forEach(function(row){var rawCount=row.getAttribute('data-rows'),count=rawCount==='unknown'?null:parseInt(rawCount,10);var rowMatch=!rows.value||(rows.value==='unknown'?count===null:(rows.value==='empty'?count===0:count!==null&&count>0));var show=(!query||row.textContent.toLowerCase().indexOf(query)!==-1)&&(!location.value||row.getAttribute('data-location')===location.value)&&(!source.value||row.getAttribute('data-source')===source.value)&&rowMatch;row.hidden=!show;if(show){visible++;}});empty.style.display=visible?'none':'block';visibleCount.textContent='Showing '+visible+' of '+entries.length+' physical tables';checkAll.checked=false;}
+			var checks=Array.prototype.slice.call(inventory.querySelectorAll('.ajcore-schema-table-check')),checkAll=document.getElementById('ajcore-schema-check-all'),actionBar=document.getElementById('ajcore-schema-actions-form'),selectedCount=document.getElementById('ajcore-schema-selected-count'),actionButtons=Array.prototype.slice.call(document.querySelectorAll('button[form="ajcore-schema-actions-form"]'));
+			var hideEmpty=document.getElementById('ajcore-schema-hide-empty');
+			try{var savedHide=localStorage.getItem('ajcSchemaHideEmpty');if(savedHide!==null){hideEmpty.checked=savedHide==='1';}}catch(e){}
+			function updateActions(){var count=checks.filter(function(check){return check.checked;}).length;actionBar.classList.toggle('is-visible',count>0);selectedCount.textContent=count?(count===1?'1 selected':count+' selected: tick one'):'';actionButtons.forEach(function(button){button.disabled=count!==1;});}
+			function filter(){var query=(search.value||'').toLowerCase(),visible=0;entries.forEach(function(row){var rawCount=row.getAttribute('data-rows'),count=rawCount==='unknown'?null:parseInt(rawCount,10);var rowMatch=(rows.value==='unused'?row.getAttribute('data-unused')==='1':(!rows.value||(rows.value==='unknown'?count===null:(rows.value==='empty'?count===0:count!==null&&count>0)))&&!(hideEmpty.checked&&count===0&&rows.value!=='empty'));var show=(!query||row.textContent.toLowerCase().indexOf(query)!==-1)&&(!location.value||row.getAttribute('data-location')===location.value)&&(!source.value||row.getAttribute('data-source')===source.value)&&rowMatch;row.hidden=!show;if(show){visible++;}});empty.style.display=visible?'none':'block';visibleCount.textContent='Showing '+visible+' of '+entries.length+' physical tables';checkAll.checked=false;}
 			[search,location,source,rows].forEach(function(control){control.addEventListener('input',filter);control.addEventListener('change',filter);});
+			var showUnused=document.getElementById('ajcore-schema-show-unused');if(showUnused){showUnused.addEventListener('click',function(e){e.preventDefault();rows.value='unused';filter();});}
+			hideEmpty.addEventListener('change',function(){try{localStorage.setItem('ajcSchemaHideEmpty',hideEmpty.checked?'1':'0');}catch(e){}filter();});
+			var sqlBtn=document.getElementById('ajcore-schema-toggle-sql'),sqlForm=document.getElementById('ajcore-schema-sql');
+			if(sqlBtn&&sqlForm){sqlBtn.addEventListener('click',function(){sqlForm.hidden=!sqlForm.hidden;if(!sqlForm.hidden){var q=sqlForm.querySelector('input[name="schema_query"]');if(q){q.focus();}}});}
+			// Click a header to sort; click again to reverse. Rows sorts numerically, uncounted last.
+			var sortCol=-1,sortDir=1,tbody=inventory.querySelector('tbody'),heads=Array.prototype.slice.call(inventory.querySelectorAll('thead th'));
+			heads.forEach(function(th,col){if(!th.dataset.sort){return;}th.addEventListener('click',function(){sortDir=(sortCol===col)?-sortDir:(th.dataset.sort==='rows'||th.dataset.sort==='size'?-1:1);sortCol=col;heads.forEach(function(h){var i=h.querySelector('.ajcore-sort-ind');if(i){i.textContent='';}});th.querySelector('.ajcore-sort-ind').textContent=sortDir>0?'▲':'▼';
+				var key=function(row){if(th.dataset.sort==='size'){return parseFloat(row.getAttribute('data-size'))||0;}if(th.dataset.sort==='rows'){var r=row.getAttribute('data-rows');return r==='unknown'?-1:parseInt(r,10);}var cell=row.children[col];var t=cell?cell.textContent.trim():'';return th.dataset.sort==='num'?parseInt(t.replace(/\D/g,''),10)||0:t.toLowerCase();};
+				entries.slice().sort(function(a,b){var x=key(a),y=key(b);return (x<y?-1:x>y?1:0)*sortDir;}).forEach(function(row){tbody.appendChild(row);});});});
+			filter();
 			checks.forEach(function(check){check.addEventListener('change',updateActions);});
 			checkAll.addEventListener('change',function(){entries.forEach(function(row){if(!row.hidden){var check=row.querySelector('.ajcore-schema-table-check');if(check){check.checked=checkAll.checked;}}});updateActions();});
 			updateActions();
 			var viewButtons=Array.prototype.slice.call(document.querySelectorAll('[data-schema-view]')),viewPanels=Array.prototype.slice.call(document.querySelectorAll('[data-schema-panel]'));
 			function showView(view){viewButtons.forEach(function(button){button.classList.toggle('is-active',button.getAttribute('data-schema-view')===view);});viewPanels.forEach(function(panel){panel.hidden=panel.getAttribute('data-schema-panel')!==view;});}
 			viewButtons.forEach(function(button){button.addEventListener('click',function(){showView(button.getAttribute('data-schema-view'));});});
-			function focusInventoryRow(row){if(!row){return;}search.value='';location.value='';source.value='';rows.value='';filter();showView('inventory');row.classList.remove('ajcore-schema-row-focus');void row.offsetWidth;row.classList.add('ajcore-schema-row-focus');row.scrollIntoView({behavior:'smooth',block:'center'});}
+			function focusInventoryRow(row){if(!row){return;}search.value='';location.value='';source.value='';rows.value='';if(row.getAttribute('data-rows')==='0'){hideEmpty.checked=false;}filter();showView('inventory');row.classList.remove('ajcore-schema-row-focus');void row.offsetWidth;row.classList.add('ajcore-schema-row-focus');row.scrollIntoView({behavior:'smooth',block:'center'});}
 			Array.prototype.slice.call(document.querySelectorAll('[data-schema-focus-table]')).forEach(function(button){button.addEventListener('click',function(){var key=button.getAttribute('data-schema-focus-table');focusInventoryRow(entries.find(function(row){return row.getAttribute('data-table-key')===key;}));});});
 			Array.prototype.slice.call(document.querySelectorAll('[data-schema-focus-logical]')).forEach(function(button){button.addEventListener('click',function(){var logical=button.getAttribute('data-schema-focus-logical');focusInventoryRow(entries.find(function(row){return row.getAttribute('data-logical-name')===logical;}));});});
 			var resultModal=document.getElementById('ajcore-schema-result-modal');
