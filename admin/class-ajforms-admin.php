@@ -3892,29 +3892,6 @@ class AJForms_Admin {
 		);
 	}
 
-	private function get_ajcore_table_inventory() {
-		global $wpdb;
-
-		$tables = array();
-		foreach ( array( 'aj_forms_', 'aj_portal_', 'aj_crm_', 'aj_auto_', 'aj_auth_' ) as $prefix ) {
-			$matches = $wpdb->get_col( $wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $wpdb->prefix . $prefix ) . '%' ) );
-			$tables = array_merge( $tables, (array) $matches );
-		}
-		$tables = array_values( array_filter( array_map( 'sanitize_text_field', (array) $tables ) ) );
-		$tables = array_values( array_unique( $tables ) );
-		sort( $tables );
-
-		$inventory = array();
-		foreach ( $tables as $table ) {
-			$inventory[] = array(
-				'table' => $table,
-				'rows'  => absint( $wpdb->get_var( "SELECT COUNT(*) FROM {$table}" ) ),
-			);
-		}
-
-		return $inventory;
-	}
-
 	private function get_portal_product_catalog_settings( $stripe_product_id ) {
 		$wpdb = $this->get_pdb();
 
@@ -4023,12 +4000,29 @@ class AJForms_Admin {
 		);
 	}
 
+	/**
+	 * Backs up the tables Master Reset clears, from the DB it clears them in (the shared portal DB
+	 * when enabled, otherwise local). Sync-history detail rows are rebuildable noise and can run
+	 * to millions of rows, so only their count is recorded.
+	 */
 	private function backup_ajcore_tables() {
-		global $wpdb;
+		$wpdb = $this->get_pdb();
 
 		$this->ensure_portal_schema();
 
-		$inventory = $this->get_ajcore_table_inventory();
+		$skip_rows = array( $this->get_portal_sync_log_items_table() );
+		$inventory = array();
+		foreach ( $this->get_portal_master_reset_plan()['cleared_tables'] as $item ) {
+			$table = $item['table'];
+			if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) !== $table ) {
+				continue;
+			}
+			$inventory[] = array(
+				'table'     => $table,
+				'rows'      => absint( $wpdb->get_var( "SELECT COUNT(*) FROM `{$table}`" ) ),
+				'skip_rows' => in_array( $table, $skip_rows, true ),
+			);
+		}
 		$upload_dir = wp_upload_dir();
 		if ( ! empty( $upload_dir['error'] ) ) {
 			return new WP_Error( 'backup_upload_dir_failed', $upload_dir['error'] );
@@ -4049,6 +4043,7 @@ class AJForms_Admin {
 		$backup = array(
 			'created_at' => current_time( 'mysql' ),
 			'site_url'   => home_url( '/' ),
+			'database'   => ! empty( $wpdb->dbname ) ? (string) $wpdb->dbname : DB_NAME,
 			'tables'     => array(),
 		);
 
@@ -4056,8 +4051,9 @@ class AJForms_Admin {
 			$table = $item['table'];
 			$backup['tables'][ $table ] = array(
 				'row_count' => absint( $item['rows'] ),
-				'columns'   => $wpdb->get_results( "SHOW COLUMNS FROM {$table}", ARRAY_A ),
-				'rows'      => $wpdb->get_results( "SELECT * FROM {$table}", ARRAY_A ),
+				'columns'   => $wpdb->get_results( "SHOW COLUMNS FROM `{$table}`", ARRAY_A ),
+				'rows'      => $item['skip_rows'] ? array() : $wpdb->get_results( "SELECT * FROM `{$table}`", ARRAY_A ),
+				'skipped'   => $item['skip_rows'],
 			);
 		}
 
@@ -12855,22 +12851,6 @@ class AJForms_Admin {
 				if ( is_array( $backup ) && ! empty( $backup['file'] ) ) {
 					$args['portal-backup-file'] = rawurlencode( $backup['file'] );
 				}
-			}
-
-			wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
-			exit;
-		}
-
-		if ( isset( $_POST['ajcore_tables_backup_nonce'] ) ) {
-			check_admin_referer( 'ajcore_tables_backup', 'ajcore_tables_backup_nonce' );
-
-			$backup = $this->backup_ajcore_tables();
-			$args   = array( 'page' => 'ajforms-settings', 'section' => 'sync' );
-
-			if ( is_wp_error( $backup ) ) {
-				$args['portal-error'] = rawurlencode( $backup->get_error_message() );
-			} else {
-				$args['portal-backup-file'] = rawurlencode( $backup['file'] );
 			}
 
 			wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
@@ -25395,7 +25375,6 @@ class AJForms_Admin {
 		$open_log_items = $open_log_id ? $pdb->get_results( $pdb->prepare( "SELECT * FROM {$this->get_portal_sync_log_items_table()} WHERE log_id = %d ORDER BY id ASC LIMIT 500", $open_log_id ) ) : array();
 		$sync_url     = wp_nonce_url( add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync', 'portal_action' => 'sync_all' ), admin_url( 'admin.php' ) ), 'ajcore_portal_sync_all' );
 		$reset_plan   = $this->get_portal_master_reset_plan();
-		$table_inventory = $this->get_ajcore_table_inventory();
 		$backup_file  = isset( $_GET['portal-backup-file'] ) ? sanitize_file_name( wp_unslash( $_GET['portal-backup-file'] ) ) : '';
 		$backup_download_url = '';
 		if ( '' !== $backup_file ) {
@@ -25539,31 +25518,6 @@ class AJForms_Admin {
 		</div>
 
 		<details class="ajforms-settings-card">
-			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'AJ Core Tables', 'ajforms' ); ?></h3></summary>
-			<p><?php esc_html_e( 'AJ Core-owned tables use wp_aj_forms_*, wp_aj_portal_*, wp_aj_crm_*, wp_aj_auto_*, and wp_aj_auth_* naming. Stripe rebuildable cache remains under wp_aj_portal_stripe_* because it powers the client portal. Local AJ Core state is stored separately so resets do not wipe portal access or service usage decisions.', 'ajforms' ); ?></p>
-			<form method="post" style="margin:0 0 12px;">
-				<?php wp_nonce_field( 'ajcore_tables_backup', 'ajcore_tables_backup_nonce' ); ?>
-				<?php submit_button( __( 'Backup AJ Core Tables', 'ajforms' ), 'secondary', 'submit', false ); ?>
-			</form>
-			<table class="widefat striped">
-				<thead>
-					<tr>
-						<th><?php esc_html_e( 'Table', 'ajforms' ); ?></th>
-						<th><?php esc_html_e( 'Rows', 'ajforms' ); ?></th>
-					</tr>
-				</thead>
-				<tbody>
-					<?php foreach ( $table_inventory as $item ) : ?>
-						<tr>
-							<td><code><?php echo esc_html( $item['table'] ); ?></code></td>
-							<td><?php echo esc_html( number_format_i18n( $item['rows'] ) ); ?></td>
-						</tr>
-					<?php endforeach; ?>
-				</tbody>
-			</table>
-		</details>
-
-		<details class="ajforms-settings-card">
 		<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Master Reset', 'ajforms' ); ?></h3></summary>
 		<form method="post" onsubmit="return window.confirm('<?php echo esc_js( __( 'Run AJ Core Client Portal master reset? This deletes rebuildable Stripe product/subscription/transaction cache, generated billing ledger rows, generated service snapshots, and sync history. It keeps WordPress users, portal mappings/access, files, compliance items, service requests, service usage states, forms, leads, and plugin settings.', 'ajforms' ) ); ?>');">
 			<?php wp_nonce_field( 'ajcore_portal_master_reset', 'ajcore_portal_master_reset_nonce' ); ?>
@@ -25599,7 +25553,7 @@ class AJForms_Admin {
 					</table>
 				</div>
 			</div>
-			<p><label><input type="checkbox" name="ajcore_backup_before_reset" value="1" checked> <?php esc_html_e( 'Create AJ Core table backup before reset', 'ajforms' ); ?></label></p>
+			<p><label><input type="checkbox" name="ajcore_backup_before_reset" value="1" checked> <?php esc_html_e( 'Back up the tables being reset first', 'ajforms' ); ?></label></p>
 			<button type="submit" name="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;"><?php esc_html_e( 'MASTER RESET', 'ajforms' ); ?></button>
 		</form>
 		</details>
