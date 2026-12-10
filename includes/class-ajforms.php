@@ -68,6 +68,7 @@ class AJForms {
 		add_filter( 'plugin_row_meta', array( $plugin_admin, 'add_plugin_row_meta_links' ), 10, 2 );
 
 		add_action( 'wp_ajax_ajf_save_form', array( $plugin_admin, 'ajax_save_form' ) );
+		add_action( 'wp_ajax_ajcore_schema_ddl', array( $plugin_admin, 'ajax_schema_ddl' ) );
 		add_action( 'wp_ajax_ajf_import_form', array( $plugin_admin, 'ajax_import_form' ) );
 		add_action( 'wp_ajax_ajf_sync_asana_reference_data', array( $plugin_admin, 'ajax_sync_asana_reference_data' ) );
 		add_action( 'wp_ajax_ajcore_test_cloudflare_connection', array( $plugin_admin, 'ajax_test_cloudflare_connection' ) );

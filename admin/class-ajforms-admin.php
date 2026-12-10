@@ -21,6 +21,36 @@ class AJForms_Admin {
 		self::$instance = $this;
 	}
 
+	/**
+	 * DB Schema → Ask AI: CREATE TABLE statements of every AJCore table (local + shared DB), as
+	 * text. Structure only: no row data (customer details) ever leaves through this.
+	 */
+	public function ajax_schema_ddl() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( 'forbidden', 403 );
+		}
+		check_ajax_referer( 'ajcore_schema_ddl' );
+		global $wpdb;
+		$pdb     = $this->get_pdb();
+		$sources = array( 'Local' => $wpdb );
+		if ( $pdb !== $wpdb ) {
+			$sources['Shared'] = $pdb;
+		}
+		$out = '';
+		foreach ( $sources as $label => $db ) {
+			$database = ! empty( $db->dbname ) ? (string) $db->dbname : DB_NAME;
+			$out     .= "\n-- ===== {$label} DB ({$database}) =====\n";
+			foreach ( (array) $db->get_col( $db->prepare( 'SHOW TABLES LIKE %s', $db->esc_like( $db->prefix . 'aj_' ) . '%' ) ) as $table ) {
+				$create = $db->get_row( "SHOW CREATE TABLE `{$table}`", ARRAY_N ); // phpcs:ignore WordPress.DB.PreparedSQL
+				if ( $create ) {
+					// AUTO_INCREMENT counters are noise for a review.
+					$out .= preg_replace( '/ AUTO_INCREMENT=\d+/', '', $create[1] ) . ";\n\n";
+				}
+			}
+		}
+		wp_send_json_success( $out );
+	}
+
 	private function get_latest_release_api_url() {
 		return 'https://api.github.com/repos/ssnanda/ajcore/releases/latest';
 	}
@@ -22124,6 +22154,7 @@ class AJForms_Admin {
 				<span class="ajcore-schema-toolbar-sep"></span>
 				<label class="ajcore-schema-hide-empty"><input type="checkbox" id="ajcore-schema-hide-empty" checked> <?php esc_html_e( 'Hide empty', 'ajforms' ); ?></label>
 				<button type="button" class="button button-small" id="ajcore-schema-toggle-sql"><?php esc_html_e( 'SQL Query', 'ajforms' ); ?></button>
+				<button type="button" class="button button-small" id="ajcore-schema-ai" data-nonce="<?php echo esc_attr( wp_create_nonce( 'ajcore_schema_ddl' ) ); ?>" data-ajax="<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>" title="<?php esc_attr_e( 'Copies inventory + CREATE TABLE statements (no row data) to paste into ChatGPT or Claude', 'ajforms' ); ?>"><?php esc_html_e( 'Ask AI: Copy Schema', 'ajforms' ); ?></button>
 				<form method="post" style="margin:0 0 0 auto;"><?php wp_nonce_field( 'ajcore_refresh_schema_counts', 'ajcore_schema_counts_nonce' ); ?><button type="submit" class="button button-small" name="ajcore_refresh_schema_counts" value="1"><?php esc_html_e( 'Update Row Counts', 'ajforms' ); ?></button></form>
 			</div>
 			<p class="description" style="margin:6px 0 0;">
@@ -22134,6 +22165,11 @@ class AJForms_Admin {
 				<?php if ( $unused_count ) : ?><a href="#" id="ajcore-schema-show-unused" style="color:#b91c1c;font-weight:600;"><?php echo esc_html( sprintf( __( '%1$d unused local tables (%2$s)', 'ajforms' ), $unused_count, size_format( $unused_bytes, 1 ) ) ); ?></a> · <?php endif; ?>
 				<?php if ( ! empty( $count_snapshot['updated_at'] ) ) : ?><?php echo esc_html( sprintf( __( 'rows as of %s', 'ajforms' ), $count_snapshot['updated_at'] ) ); ?><?php else : ?><strong><?php esc_html_e( 'Rows not counted yet', 'ajforms' ); ?></strong><?php endif; ?>
 			</p>
+			<div id="ajcore-schema-ai-panel" hidden style="margin:8px 0 0;">
+				<div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;"><strong id="ajcore-schema-ai-status"></strong><button type="button" class="button button-small" id="ajcore-schema-ai-copy"><?php esc_html_e( 'Copy', 'ajforms' ); ?></button><button type="button" class="button button-small" id="ajcore-schema-ai-close"><?php esc_html_e( 'Close', 'ajforms' ); ?></button></div>
+				<textarea id="ajcore-schema-ai-text" readonly style="width:100%;height:220px;font-family:monospace;font-size:11.5px;"></textarea>
+			</div>
+			<script>window.ajcoreSchemaMeta = <?php echo wp_json_encode( array( 'site' => home_url( '/' ), 'sizes' => array_map( function ( $sz ) { return array( 'database' => $sz['database'], 'total' => size_format( $sz['total'], 1 ), 'tables' => $sz['tables'], 'ajcore' => size_format( $sz['aj'], 1 ) ); }, $db_sizes ), 'rows_as_of' => isset( $count_snapshot['updated_at'] ) ? $count_snapshot['updated_at'] : '' ) ); ?>;</script>
 			<form method="post" class="ajcore-log-cleanup" onsubmit="var b=event.submitter;return window.confirm((b&&b.dataset.confirm)||'Delete these log rows?');">
 				<?php wp_nonce_field( 'ajcore_log_cleanup', 'ajcore_log_cleanup_nonce' ); ?>
 				<strong><?php esc_html_e( 'Clean Up Logs', 'ajforms' ); ?></strong>
@@ -22213,6 +22249,26 @@ class AJForms_Admin {
 			function filter(){var query=(search.value||'').toLowerCase(),visible=0;entries.forEach(function(row){var rawCount=row.getAttribute('data-rows'),count=rawCount==='unknown'?null:parseInt(rawCount,10);var rowMatch=(rows.value==='unused'?row.getAttribute('data-unused')==='1':(!rows.value||(rows.value==='unknown'?count===null:(rows.value==='empty'?count===0:count!==null&&count>0)))&&!(hideEmpty.checked&&count===0&&rows.value!=='empty'));var show=(!query||row.textContent.toLowerCase().indexOf(query)!==-1)&&(!location.value||row.getAttribute('data-location')===location.value)&&(!source.value||row.getAttribute('data-source')===source.value)&&rowMatch;row.hidden=!show;if(show){visible++;}});empty.style.display=visible?'none':'block';visibleCount.textContent='Showing '+visible+' of '+entries.length+' physical tables';checkAll.checked=false;}
 			[search,location,source,rows].forEach(function(control){control.addEventListener('input',filter);control.addEventListener('change',filter);});
 			var showUnused=document.getElementById('ajcore-schema-show-unused');if(showUnused){showUnused.addEventListener('click',function(e){e.preventDefault();rows.value='unused';filter();});}
+			var aiBtn=document.getElementById('ajcore-schema-ai'),aiPanel=document.getElementById('ajcore-schema-ai-panel'),aiText=document.getElementById('ajcore-schema-ai-text'),aiStatus=document.getElementById('ajcore-schema-ai-status');
+			function aiCopy(){aiText.select();var ok=false;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(aiText.value).then(function(){aiStatus.textContent='Copied ('+Math.round(aiText.value.length/1024)+' KB). Paste into ChatGPT or Claude.';},function(){aiStatus.textContent='Select all in the box and copy.';});return;}try{ok=document.execCommand('copy');}catch(e){}aiStatus.textContent=ok?'Copied.':'Select all in the box and copy.';}
+			if(aiBtn){aiBtn.addEventListener('click',function(){
+				var m=window.ajcoreSchemaMeta||{},L=[];
+				L.push('I run a WordPress plugin (AJCore) on a multi-site setup: each site has its own WordPress database ("Local"), and shared business data (Stripe cache, portal, finance, logs) lives in one "Shared" MySQL database used by all sites. Host: shared hosting with a 3 GB per-database limit.');
+				L.push('Please review this schema and inventory and tell me: (1) tables that look unused, duplicated or safe to drop, (2) what is growing and needs retention/cleanup, (3) missing or redundant indexes, (4) column type or design problems, (5) anything risky. Be concrete and prioritised.');
+				L.push('');L.push('Site: '+(m.site||''));
+				Object.keys(m.sizes||{}).forEach(function(k){var z=m.sizes[k];L.push(k+': '+z.database+' total '+z.total+' ('+z.tables+' tables, AJCore tables '+z.ajcore+')');});
+				if(m.rows_as_of){L.push('Row counts as of '+m.rows_as_of);}
+				L.push('"Not used" = a Local copy of a table that this site reads/writes in the Shared DB instead.');
+				L.push('');L.push('| # | Table | DB | Rows | Size | Purpose | Stripe | Not used | Related |');L.push('|---|---|---|---|---|---|---|---|---|');
+				entries.forEach(function(row){var c=row.children;var cell=function(i){return c[i]?c[i].textContent.replace(/\s+/g,' ').replace(/\|/g,'/').trim():'';};L.push('| '+cell(1)+' | '+cell(2)+' | '+cell(3).replace(/\s*Not used$/,'')+' | '+cell(4)+' | '+cell(5)+' | '+cell(6)+' | '+cell(7)+' | '+(row.getAttribute('data-unused')==='1'?'yes':'')+' | '+cell(8)+' |');});
+				aiPanel.hidden=false;aiStatus.textContent='Loading CREATE TABLE statements…';aiText.value=L.join('\n');
+				var body=new URLSearchParams();body.append('action','ajcore_schema_ddl');body.append('_ajax_nonce',aiBtn.dataset.nonce);
+				fetch(aiBtn.dataset.ajax,{method:'POST',credentials:'same-origin',body:body}).then(function(r){return r.json();}).then(function(j){
+					aiText.value=L.join('\n')+'\n\n## CREATE TABLE statements (structure only, no data)\n```sql'+(j&&j.success?j.data:'\n-- could not load')+'```\n';aiCopy();
+				}).catch(function(){aiStatus.textContent='Could not load CREATE TABLE statements; inventory only.';aiCopy();});
+			});}
+			document.getElementById('ajcore-schema-ai-copy').addEventListener('click',aiCopy);
+			document.getElementById('ajcore-schema-ai-close').addEventListener('click',function(){aiPanel.hidden=true;});
 			hideEmpty.addEventListener('change',function(){try{localStorage.setItem('ajcSchemaHideEmpty',hideEmpty.checked?'1':'0');}catch(e){}filter();});
 			var sqlBtn=document.getElementById('ajcore-schema-toggle-sql'),sqlForm=document.getElementById('ajcore-schema-sql');
 			if(sqlBtn&&sqlForm){sqlBtn.addEventListener('click',function(){sqlForm.hidden=!sqlForm.hidden;if(!sqlForm.hidden){var q=sqlForm.querySelector('input[name="schema_query"]');if(q){q.focus();}}});}
