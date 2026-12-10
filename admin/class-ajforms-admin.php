@@ -3664,10 +3664,12 @@ class AJForms_Admin {
 	 * Deletes sync-history detail rows in batches until done or the time budget runs out, then
 	 * rebuilds the table so the host's on-disk size (what Hostinger meters) actually shrinks.
 	 *
-	 * @param string $mode 'old' (older than retention days), 'unchanged' (noise rows) or 'all' (TRUNCATE).
+	 * 'purge' removes rows older than the retention days, plus (at the "Changes & failures" detail
+	 * level) the unchanged/skipped rows every sync re-writes. 'all' empties the table (TRUNCATE).
+	 *
 	 * @return array{deleted:int,remaining:bool,optimized:bool}|WP_Error
 	 */
-	private function purge_portal_sync_history( $mode, $days = null, $time_budget = 20 ) {
+	private function purge_portal_sync_history( $mode = 'purge', $time_budget = 20 ) {
 		$pdb   = $this->get_pdb();
 		$items = $this->get_portal_sync_log_items_table();
 		$logs  = $this->get_portal_sync_logs_table();
@@ -3689,20 +3691,25 @@ class AJForms_Admin {
 			return $result;
 		}
 
-		if ( 'old' === $mode ) {
-			$days = null === $days ? $this->get_portal_sync_settings()['log_retention_days'] : absint( $days );
-			if ( $days < 1 ) {
-				return $result;
-			}
-			$cutoff = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - ( $days * DAY_IN_SECONDS ) );
-			// created_at is unindexed, but PK order is oldest-first so each batch finds matches at once.
-			$sql = $pdb->prepare( "DELETE FROM `{$items}` WHERE created_at < %s ORDER BY id ASC LIMIT 20000", $cutoff );
-		} elseif ( 'unchanged' === $mode ) {
-			$actions = $this->get_portal_sync_unchanged_actions();
-			$sql     = $pdb->prepare( "DELETE FROM `{$items}` WHERE action IN (" . implode( ',', array_fill( 0, count( $actions ), '%s' ) ) . ') LIMIT 20000', $actions );
-		} else {
-			return new WP_Error( 'sync_log_purge_mode', __( 'Unknown purge mode.', 'ajforms' ) );
+		$settings = $this->get_portal_sync_settings();
+		$where    = array();
+		$params   = array();
+		$cutoff   = '';
+		if ( $settings['log_retention_days'] > 0 ) {
+			$cutoff   = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - ( $settings['log_retention_days'] * DAY_IN_SECONDS ) );
+			$where[]  = 'created_at < %s';
+			$params[] = $cutoff;
 		}
+		if ( 'all' !== $settings['log_detail'] ) {
+			$actions = $this->get_portal_sync_unchanged_actions();
+			$where[] = 'action IN (' . implode( ',', array_fill( 0, count( $actions ), '%s' ) ) . ')';
+			$params  = array_merge( $params, $actions );
+		}
+		if ( empty( $where ) ) {
+			return $result;
+		}
+		// PK order is oldest-first, so old rows are found at once even though created_at is unindexed.
+		$sql = $pdb->prepare( "DELETE FROM `{$items}` WHERE " . implode( ' OR ', $where ) . ' ORDER BY id ASC LIMIT 20000', $params );
 
 		$started = microtime( true );
 		do {
@@ -3715,7 +3722,7 @@ class AJForms_Admin {
 
 		$result['remaining'] = $affected >= 20000;
 
-		if ( 'old' === $mode ) {
+		if ( '' !== $cutoff ) {
 			$pdb->query( $pdb->prepare( "DELETE FROM `{$logs}` WHERE started_at < %s AND status <> 'started'", $cutoff ) );
 		}
 
@@ -3727,21 +3734,14 @@ class AJForms_Admin {
 		return $result;
 	}
 
-	/** Daily retention purge, run after a sync finishes. */
+	/** Daily purge, run after a sync finishes. */
 	private function maybe_purge_portal_sync_history() {
-		$settings = $this->get_portal_sync_settings();
-		if ( $settings['log_retention_days'] < 1 ) {
-			return;
-		}
 		$last_run = absint( get_option( 'ajcore_portal_sync_history_last_purge', 0 ) );
 		if ( $last_run > ( time() - DAY_IN_SECONDS ) ) {
 			return;
 		}
 		update_option( 'ajcore_portal_sync_history_last_purge', time(), false );
-		$this->purge_portal_sync_history( 'old', $settings['log_retention_days'] );
-		if ( 'all' !== $settings['log_detail'] ) {
-			$this->purge_portal_sync_history( 'unchanged' );
-		}
+		$this->purge_portal_sync_history( 'purge' );
 	}
 
 	/** Rows and approximate size of the sync-history tables (information_schema estimates). */
@@ -3757,14 +3757,14 @@ class AJForms_Admin {
 		$pdb->suppress_errors( $suppressed );
 		$rows   = $pdb->get_results(
 			$pdb->prepare(
-				'SELECT table_rows, data_length + index_length + data_free AS bytes FROM information_schema.tables WHERE table_schema = %s AND table_name IN (%s, %s)',
+				'SELECT table_rows AS est_rows, data_length + index_length + data_free AS bytes FROM information_schema.tables WHERE table_schema = %s AND table_name IN (%s, %s)',
 				$schema,
 				$tables[0],
 				$tables[1]
 			)
 		);
 		foreach ( (array) $rows as $row ) {
-			$out['rows'] += absint( $row->table_rows );
+			$out['rows'] += absint( $row->est_rows );
 			$out['mb']   += (float) $row->bytes / 1048576;
 		}
 		return $out;
@@ -12882,14 +12882,7 @@ class AJForms_Admin {
 			$storage_action = sanitize_key( wp_unslash( $_POST['ajcore_sync_storage_action'] ) );
 			$args           = array( 'page' => 'ajforms-settings', 'section' => 'sync' );
 
-			if ( 'save' === $storage_action ) {
-				$raw = get_option( 'ajcore_portal_sync_settings', array() );
-				$raw = is_array( $raw ) ? $raw : array();
-				$raw['log_detail']         = ( isset( $_POST['sync_log_detail'] ) && 'all' === sanitize_key( wp_unslash( $_POST['sync_log_detail'] ) ) ) ? 'all' : 'changes';
-				$raw['log_retention_days'] = isset( $_POST['sync_log_retention_days'] ) ? absint( wp_unslash( $_POST['sync_log_retention_days'] ) ) : 30;
-				update_option( 'ajcore_portal_sync_settings', $raw, false );
-				$args['sync-storage'] = 'saved';
-			} elseif ( in_array( $storage_action, array( 'old', 'unchanged', 'all' ), true ) ) {
+			if ( in_array( $storage_action, array( 'purge', 'all' ), true ) ) {
 				$purge = $this->purge_portal_sync_history( $storage_action );
 				if ( is_wp_error( $purge ) ) {
 					$args['portal-error'] = rawurlencode( $purge->get_error_message() );
@@ -12926,8 +12919,8 @@ class AJForms_Admin {
 					'enabled'            => ! empty( $_POST['sync_enabled'] ) ? 1 : 0,
 					'frequency'          => $frequency,
 					'jobs'               => $jobs,
-					'log_detail'         => $current_sync_settings['log_detail'],
-					'log_retention_days' => $current_sync_settings['log_retention_days'],
+					'log_detail'         => isset( $_POST['sync_log_detail'] ) ? ( 'all' === sanitize_key( wp_unslash( $_POST['sync_log_detail'] ) ) ? 'all' : 'changes' ) : $current_sync_settings['log_detail'],
+					'log_retention_days' => isset( $_POST['sync_log_retention_days'] ) ? absint( wp_unslash( $_POST['sync_log_retention_days'] ) ) : $current_sync_settings['log_retention_days'],
 				),
 				false
 			);
@@ -25423,12 +25416,45 @@ class AJForms_Admin {
 			}
 		}
 		?>
+		<?php
+		$sync_owner   = ! function_exists( 'ajcore_is_stripe_sync_owner' ) || ajcore_is_stripe_sync_owner();
+		$sync_storage = $this->get_portal_sync_history_storage();
+		$sync_notice  = isset( $_GET['sync-storage'] ) ? sanitize_key( wp_unslash( $_GET['sync-storage'] ) ) : '';
+		?>
+		<?php
+		// Stat groups for the Sync Center; zero counts are hidden, "Needs attention" is flagged.
+		$sync_stat_groups = array(
+			array( 'label' => __( 'Stripe cache', 'ajforms' ), 'warn' => false, 'items' => array(
+				__( 'customers', 'ajforms' )       => $cache_counts['customers'],
+				__( 'products', 'ajforms' )        => $cache_counts['products'],
+				__( 'subscriptions', 'ajforms' )   => $cache_counts['subscriptions'],
+				__( 'billing records', 'ajforms' ) => $cache_counts['ledger'],
+			) ),
+			array( 'label' => __( 'Portal', 'ajforms' ), 'warn' => false, 'items' => array(
+				__( 'users linked', 'ajforms' )    => $cache_counts['mappings'],
+				__( 'customer states', 'ajforms' ) => $cache_counts['customer_states'],
+				__( 'service states', 'ajforms' )  => $cache_counts['service_states'],
+			) ),
+			array( 'label' => __( 'Needs attention', 'ajforms' ), 'warn' => true, 'items' => array(
+				__( 'unmatched payments', 'ajforms' )   => $reconciliation['unmatched_payments'],
+				__( 'unmatched refunds', 'ajforms' )    => $reconciliation['unmatched_refunds'],
+				__( 'missing portal users', 'ajforms' ) => $reconciliation['missing_users'],
+				__( 'failed sync logs', 'ajforms' )     => $reconciliation['failed'],
+			) ),
+		);
+		?>
 		<div class="ajforms-settings-card ajcore-sync-panel">
-			<div class="ajcore-section-head"><div><h2><?php esc_html_e( 'Sync Center', 'ajforms' ); ?></h2><p><?php esc_html_e( 'Run Stripe sync jobs, review cache counts, check data quality, and inspect sync history from one workspace.', 'ajforms' ); ?></p></div></div>
-			<p><strong><?php esc_html_e( 'Stripe Webhook URL:', 'ajforms' ); ?></strong> <code><?php echo esc_html( add_query_arg( 'ajcore_stripe_webhook', '1', home_url( '/' ) ) ); ?></code></p>
-
+			<div class="ajcore-section-head"><div><h2 style="margin:0;"><?php esc_html_e( 'Sync Center', 'ajforms' ); ?></h2></div><code title="<?php esc_attr_e( 'Stripe webhook URL', 'ajforms' ); ?>"><?php echo esc_html( add_query_arg( 'ajcore_stripe_webhook', '1', home_url( '/' ) ) ); ?></code></div>
+			<div style="display:flex;gap:8px;flex-wrap:wrap;margin:10px 0 0;">
+				<?php if ( $sync_owner ) : ?>
+					<a class="button button-primary" href="<?php echo esc_url( $sync_url ); ?>"><?php esc_html_e( 'Run Sync Now', 'ajforms' ); ?></a>
+				<?php endif; ?>
+				<button type="submit" class="button" form="ajcore-sync-settings-form"><?php esc_html_e( 'Save Settings', 'ajforms' ); ?></button>
+				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Delete history rows past the keep window and unchanged rows, then shrink the table. Also runs daily after a sync.', 'ajforms' ); ?>"><?php esc_html_e( 'Purge History', 'ajforms' ); ?></button>
+				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete ALL sync history detail rows? Run summaries are kept.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Clear History', 'ajforms' ); ?></button>
+			</div>
 			<?php if ( isset( $_GET['portal-sync-settings'] ) ) : ?>
-				<div class="notice notice-success inline"><p><?php esc_html_e( 'Sync schedule saved.', 'ajforms' ); ?></p></div>
+				<div class="notice notice-success inline"><p><?php esc_html_e( 'Sync settings saved.', 'ajforms' ); ?></p></div>
 			<?php endif; ?>
 			<?php if ( isset( $_GET['portal-sync-queued'] ) ) : ?>
 				<div class="notice notice-success inline"><p><?php esc_html_e( 'Sync started — it runs in the background; the sync history below updates on its own.', 'ajforms' ); ?></p></div>
@@ -25445,112 +25471,71 @@ class AJForms_Admin {
 			<?php if ( isset( $_GET['portal-error'] ) ) : ?>
 				<div class="notice notice-error inline"><p><?php echo esc_html( sanitize_text_field( wp_unslash( $_GET['portal-error'] ) ) ); ?></p></div>
 			<?php endif; ?>
-			<form method="post" class="ajcore-sync-schedule" style="display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;margin:12px 0;padding:10px 12px;border:1px solid #dbe7f3;border-radius:10px;background:#f8fafc;">
-				<?php wp_nonce_field( 'ajcore_save_portal_sync_settings', 'ajcore_portal_sync_settings_nonce' ); ?>
-				<strong><?php esc_html_e( 'Schedule', 'ajforms' ); ?></strong>
-				<label><input type="checkbox" name="sync_enabled" value="1" <?php checked( ! empty( $settings['enabled'] ) ); ?>> <?php esc_html_e( 'Enabled', 'ajforms' ); ?></label>
-				<select name="sync_frequency" aria-label="<?php esc_attr_e( 'Frequency', 'ajforms' ); ?>">
-					<?php foreach ( $frequencies as $frequency_key => $frequency_label ) : ?>
-						<option value="<?php echo esc_attr( $frequency_key ); ?>" <?php selected( $settings['frequency'], $frequency_key ); ?>><?php echo esc_html( $frequency_label ); ?></option>
-					<?php endforeach; ?>
-				</select>
-				<?php // Order matters: Products, Customers, Subscriptions, then Invoices / Charges; the automatic run uses this order. ?>
-				<?php foreach ( $jobs as $job_key => $job_label ) : ?>
-					<label><input type="checkbox" name="sync_jobs[]" value="<?php echo esc_attr( $job_key ); ?>" <?php checked( in_array( $job_key, $settings['jobs'], true ) ); ?>> <?php echo esc_html( $job_label ); ?></label>
-				<?php endforeach; ?>
-				<button type="submit" class="button button-primary"><?php esc_html_e( 'Save Schedule', 'ajforms' ); ?></button>
-				<span class="description" style="flex-basis:100%;margin:0;"><?php echo esc_html( sprintf( __( 'Next: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) . ( $last_run ? ' · ' . sprintf( __( 'Last: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) : '' ) ); ?></span>
-			</form>
-			<div class="ajforms-settings-inline-actions">
-				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d customers cached', 'ajforms' ), $cache_counts['customers'] ) ); ?></span>
-				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d products cached', 'ajforms' ), $cache_counts['products'] ) ); ?></span>
-				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d Stripe subscriptions cached', 'ajforms' ), $cache_counts['subscriptions'] ) ); ?></span>
-				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d billing records cached', 'ajforms' ), $cache_counts['ledger'] ) ); ?></span>
-				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d portal users linked', 'ajforms' ), $cache_counts['mappings'] ) ); ?></span>
-				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d customer states preserved', 'ajforms' ), $cache_counts['customer_states'] ) ); ?></span>
-				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d service states preserved', 'ajforms' ), $cache_counts['service_states'] ) ); ?></span>
-			</div>
-
-			<div class="ajforms-settings-card" style="margin:16px 0 0;">
-				<h4 style="margin-top:0;"><?php esc_html_e( 'Data Quality / Reconciliation', 'ajforms' ); ?></h4>
-				<div class="ajforms-settings-inline-actions">
-					<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d unmatched payments', 'ajforms' ), $reconciliation['unmatched_payments'] ) ); ?></span>
-					<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d unmatched refunds', 'ajforms' ), $reconciliation['unmatched_refunds'] ) ); ?></span>
-					<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d missing portal users', 'ajforms' ), $reconciliation['missing_users'] ) ); ?></span>
-					<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d failed sync logs', 'ajforms' ), $reconciliation['failed'] ) ); ?></span>
-				</div>
-				<?php if ( ! empty( $reconciliation['key_warnings'] ) ) : ?>
-					<ul style="margin:12px 0 0;list-style:disc;padding-left:22px;">
-						<?php foreach ( $reconciliation['key_warnings'] as $warning ) : ?>
-							<li><?php echo esc_html( $warning ); ?></li>
-						<?php endforeach; ?>
-					</ul>
-				<?php endif; ?>
-			</div>
-
-			<?php if ( function_exists( 'ajcore_is_stripe_sync_owner' ) && ! ajcore_is_stripe_sync_owner() ) : ?>
-				<div class="notice notice-warning inline" style="display:flex;align-items:center;gap:10px;padding:12px 16px;margin-top:12px;border-left-color:#f59e0b">
-					<span style="font-size:20px">🔒</span>
-					<div>
-						<strong><?php esc_html_e( 'Read-only on this site', 'ajforms' ); ?></strong> —
-						<?php esc_html_e( 'Stripe sync runs on the Master site only. This site reads from the shared database. You can view sync history and cache counts below.', 'ajforms' ); ?>
-					</div>
-				</div>
-			<?php else : ?>
-				<div class="ajforms-settings-inline-actions" style="margin-top:12px;">
-					<a class="button button-primary" href="<?php echo esc_url( $sync_url ); ?>"><?php esc_html_e( 'Run Selected Sync Now', 'ajforms' ); ?></a>
-					<?php foreach ( $jobs as $job_key => $job_label ) : ?>
-						<a class="button" href="<?php echo esc_url( wp_nonce_url( add_query_arg( array( 'page' => 'ajforms-settings', 'section' => 'sync', 'portal_action' => 'sync_' . $job_key ), admin_url( 'admin.php' ) ), 'ajcore_portal_sync_' . $job_key ) ); ?>"><?php echo esc_html( sprintf( __( 'Sync %s', 'ajforms' ), $job_label ) ); ?></a>
-					<?php endforeach; ?>
-				</div>
-			<?php endif; ?>
-		</div>
-
-		<?php
-		$sync_storage   = $this->get_portal_sync_history_storage();
-		$sync_last_auto = absint( get_option( 'ajcore_portal_sync_history_last_purge', 0 ) );
-		$sync_notice    = isset( $_GET['sync-storage'] ) ? sanitize_key( wp_unslash( $_GET['sync-storage'] ) ) : '';
-		?>
-		<div class="ajforms-settings-card" id="ajcore-sync-storage">
-			<div class="ajcore-section-head"><div><h3 style="margin:0;"><?php esc_html_e( 'Sync History Storage', 'ajforms' ); ?></h3></div><span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '~%1$s rows · ~%2$s MB', 'ajforms' ), number_format_i18n( $sync_storage['rows'] ), number_format_i18n( $sync_storage['mb'] ) ) ); ?></span></div>
-			<?php if ( 'saved' === $sync_notice ) : ?>
-				<div class="notice notice-success inline"><p><?php esc_html_e( 'Saved.', 'ajforms' ); ?></p></div>
-			<?php elseif ( 'purged' === $sync_notice || 'partial' === $sync_notice ) : ?>
+			<?php if ( 'purged' === $sync_notice || 'partial' === $sync_notice ) : ?>
 				<div class="notice <?php echo 'partial' === $sync_notice ? 'notice-warning' : 'notice-success'; ?> inline"><p>
 					<?php
-					echo esc_html( sprintf( __( 'Deleted %s rows.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) ) );
+					echo esc_html( sprintf( __( 'Deleted %s history rows.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) ) );
 					echo ' ';
 					if ( 'partial' === $sync_notice ) {
-						esc_html_e( 'More remain: click again (or Clear all).', 'ajforms' );
+						esc_html_e( 'More remain: click Purge History again.', 'ajforms' );
 					} elseif ( ! empty( $_GET['sync-storage-optimized'] ) ) {
 						esc_html_e( 'Table file rebuilt.', 'ajforms' );
 					}
 					?>
 				</p></div>
 			<?php endif; ?>
-			<form method="post" style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin:8px 0 10px;">
-				<?php wp_nonce_field( 'ajcore_sync_storage', 'ajcore_sync_storage_nonce' ); ?>
-				<label><?php esc_html_e( 'Detail level', 'ajforms' ); ?><br>
-					<select name="sync_log_detail">
-						<option value="changes" <?php selected( $settings['log_detail'], 'changes' ); ?>><?php esc_html_e( 'Changes & failures', 'ajforms' ); ?></option>
-						<option value="all" <?php selected( $settings['log_detail'], 'all' ); ?>><?php esc_html_e( 'Everything (large)', 'ajforms' ); ?></option>
+			<?php if ( ! $sync_owner ) : ?>
+				<div class="notice notice-warning inline"><p>🔒 <strong><?php esc_html_e( 'Read-only on this site:', 'ajforms' ); ?></strong> <?php esc_html_e( 'Stripe sync runs on the Master site.', 'ajforms' ); ?></p></div>
+			<?php endif; ?>
+
+			<form method="post" id="ajcore-sync-storage-form"><?php wp_nonce_field( 'ajcore_sync_storage', 'ajcore_sync_storage_nonce' ); ?></form>
+			<form method="post" id="ajcore-sync-settings-form">
+				<?php wp_nonce_field( 'ajcore_save_portal_sync_settings', 'ajcore_portal_sync_settings_nonce' ); ?>
+				<div style="display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;margin:8px 0 0;padding:8px 12px;border:1px solid #dbe7f3;border-radius:10px;background:#f8fafc;">
+					<strong style="min-width:64px;"><?php esc_html_e( 'Schedule', 'ajforms' ); ?></strong>
+					<label><input type="checkbox" name="sync_enabled" value="1" <?php checked( ! empty( $settings['enabled'] ) ); ?>> <?php esc_html_e( 'Enabled', 'ajforms' ); ?></label>
+					<select name="sync_frequency" aria-label="<?php esc_attr_e( 'Frequency', 'ajforms' ); ?>">
+						<?php foreach ( $frequencies as $frequency_key => $frequency_label ) : ?>
+							<option value="<?php echo esc_attr( $frequency_key ); ?>" <?php selected( $settings['frequency'], $frequency_key ); ?>><?php echo esc_html( $frequency_label ); ?></option>
+						<?php endforeach; ?>
 					</select>
-				</label>
-				<label><?php esc_html_e( 'Keep days', 'ajforms' ); ?><br>
-					<input type="number" name="sync_log_retention_days" min="0" step="1" value="<?php echo esc_attr( $settings['log_retention_days'] ); ?>" style="width:90px;">
-				</label>
-				<button type="submit" class="button" name="ajcore_sync_storage_action" value="save"><?php esc_html_e( 'Save', 'ajforms' ); ?></button>
-				<span class="description"><?php echo esc_html( $sync_last_auto ? sprintf( __( 'Auto purge: daily after sync, last %s. 0 days = off.', 'ajforms' ), wp_date( 'Y-m-d H:i', $sync_last_auto ) ) : __( 'Auto purge: daily after sync. 0 days = off.', 'ajforms' ) ); ?></span>
+					<?php // Order matters: Products, Customers, Subscriptions, then Invoices / Charges; scheduled and manual runs use this order. ?>
+					<?php foreach ( $jobs as $job_key => $job_label ) : ?>
+						<label><input type="checkbox" name="sync_jobs[]" value="<?php echo esc_attr( $job_key ); ?>" <?php checked( in_array( $job_key, $settings['jobs'], true ) ); ?>> <?php echo esc_html( $job_label ); ?></label>
+					<?php endforeach; ?>
+					<span class="description" style="margin-left:auto;"><?php echo esc_html( sprintf( __( 'Next: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) . ( $last_run ? ' · ' . sprintf( __( 'Last: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) : '' ) ); ?></span>
+				</div>
+				<div style="display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;margin:8px 0 0;padding:8px 12px;border:1px solid #dbe7f3;border-radius:10px;background:#f8fafc;">
+					<?php // Detail rows live in the shared portal DB and count toward its hosting quota (see purge_portal_sync_history()). ?>
+					<strong style="min-width:64px;"><?php esc_html_e( 'History', 'ajforms' ); ?></strong>
+					<select name="sync_log_detail" aria-label="<?php esc_attr_e( 'Detail level', 'ajforms' ); ?>">
+						<option value="changes" <?php selected( $settings['log_detail'], 'changes' ); ?>><?php esc_html_e( 'Log changes & failures', 'ajforms' ); ?></option>
+						<option value="all" <?php selected( $settings['log_detail'], 'all' ); ?>><?php esc_html_e( 'Log everything (large)', 'ajforms' ); ?></option>
+					</select>
+					<label><?php esc_html_e( 'Keep', 'ajforms' ); ?> <input type="number" name="sync_log_retention_days" min="0" step="1" value="<?php echo esc_attr( $settings['log_retention_days'] ); ?>" style="width:70px;" title="<?php esc_attr_e( '0 = keep forever', 'ajforms' ); ?>"> <?php esc_html_e( 'days', 'ajforms' ); ?></label>
+					<span class="description" style="margin-left:auto;"><?php echo esc_html( sprintf( __( '~%1$s rows · ~%2$s MB', 'ajforms' ), number_format_i18n( $sync_storage['rows'] ), number_format_i18n( $sync_storage['mb'] ) ) ); ?></span>
+				</div>
 			</form>
-			<form method="post" style="display:flex;gap:8px;flex-wrap:wrap;margin:0;">
-				<?php wp_nonce_field( 'ajcore_sync_storage', 'ajcore_sync_storage_nonce' ); ?>
-				<button type="submit" class="button" name="ajcore_sync_storage_action" value="old"><?php esc_html_e( 'Purge Older Than Keep Days', 'ajforms' ); ?></button>
-				<button type="submit" class="button" name="ajcore_sync_storage_action" value="unchanged"><?php esc_html_e( 'Remove Unchanged Rows', 'ajforms' ); ?></button>
-				<button type="submit" class="button button-link-delete" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete ALL sync history detail rows? Sync run summaries are kept.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Clear All Detail Rows', 'ajforms' ); ?></button>
-			</form>
-			<details style="margin-top:8px;"><summary class="description"><?php esc_html_e( 'About', 'ajforms' ); ?></summary>
-				<p class="description"><?php esc_html_e( 'Detail rows live in the shared portal DB and count toward its hosting quota. "Unchanged" = updated/preserved/skipped/duplicate rows that every sync re-writes. Purges delete in batches, then OPTIMIZE TABLE so the on-disk size shrinks. Sizes here are MySQL estimates; the host may report more.', 'ajforms' ); ?></p>
-			</details>
+
+			<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px;margin-top:10px;">
+				<?php foreach ( $sync_stat_groups as $stat_group ) : ?>
+					<?php $stat_items = array_filter( $stat_group['items'] ); ?>
+					<?php if ( empty( $stat_items ) ) { continue; } ?>
+					<div style="padding:8px 12px;border:1px solid <?php echo $stat_group['warn'] ? '#fcd34d' : '#e2e8f0'; ?>;border-radius:10px;background:<?php echo $stat_group['warn'] ? '#fffbeb' : '#fff'; ?>;">
+						<div style="margin-bottom:4px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:<?php echo $stat_group['warn'] ? '#92400e' : '#64748b'; ?>;"><?php echo esc_html( $stat_group['label'] ); ?></div>
+						<?php foreach ( $stat_items as $stat_label => $stat_value ) : ?>
+							<div style="display:flex;justify-content:space-between;gap:12px;line-height:1.7;"><span><?php echo esc_html( $stat_label ); ?></span><strong><?php echo esc_html( number_format_i18n( $stat_value ) ); ?></strong></div>
+						<?php endforeach; ?>
+					</div>
+				<?php endforeach; ?>
+			</div>
+			<?php if ( ! empty( $reconciliation['key_warnings'] ) ) : ?>
+				<ul style="margin:10px 0 0;list-style:disc;padding-left:22px;">
+					<?php foreach ( $reconciliation['key_warnings'] as $warning ) : ?>
+						<li><?php echo esc_html( $warning ); ?></li>
+					<?php endforeach; ?>
+				</ul>
+			<?php endif; ?>
 		</div>
 
 		<details class="ajforms-settings-card">
@@ -25615,7 +25600,7 @@ class AJForms_Admin {
 				</div>
 			</div>
 			<p><label><input type="checkbox" name="ajcore_backup_before_reset" value="1" checked> <?php esc_html_e( 'Create AJ Core table backup before reset', 'ajforms' ); ?></label></p>
-			<?php submit_button( __( 'MASTER RESET', 'ajforms' ), 'delete', 'submit', false ); ?>
+			<button type="submit" name="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;"><?php esc_html_e( 'MASTER RESET', 'ajforms' ); ?></button>
 		</form>
 		</details>
 
@@ -25642,7 +25627,7 @@ class AJForms_Admin {
 		}, <?php echo $sync_running ? 10000 : 5000; ?>);
 		</script>
 		<?php endif; ?>
-		<details class="ajforms-settings-card" open>
+		<details class="ajforms-settings-card">
 			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— running, refreshes every 10s', 'ajforms' ); ?></span><?php endif; ?></h3></summary>
 			<table class="widefat striped">
 				<thead>
