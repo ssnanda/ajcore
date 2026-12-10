@@ -25592,6 +25592,88 @@ class AJForms_Admin {
 	}
 
 
+	/**
+	 * Settings → System → Scheduled Jobs: every WP-Cron event on this site (read-only), AJCore jobs
+	 * first. WP-Cron only fires on page loads (or a real cron hitting wp-cron.php), so an event whose
+	 * time has passed is "overdue", not broken.
+	 */
+	private function display_scheduled_jobs_section() {
+		$crons     = function_exists( '_get_cron_array' ) ? (array) _get_cron_array() : array();
+		$schedules = wp_get_schedules();
+		$now       = time();
+		$owners    = array(
+			'ajcore_ra_'  => 'AJCore RA',
+			'ajcore_hoa_' => 'AJCore HOA',
+			'ajcore_'     => 'AJCore',
+			'ajforms_'    => 'AJCore',
+			'ajnanda_'    => 'AJNanda',
+			'ajlisting_'  => 'AJListing',
+			'wp_'         => 'WordPress',
+		);
+		$rows = array();
+		foreach ( $crons as $timestamp => $hooks ) {
+			foreach ( (array) $hooks as $hook => $events ) {
+				foreach ( (array) $events as $event ) {
+					$owner = __( 'Other', 'ajforms' );
+					foreach ( $owners as $prefix => $label ) {
+						if ( 0 === strpos( (string) $hook, $prefix ) ) {
+							$owner = $label;
+							break;
+						}
+					}
+					$interval = isset( $event['interval'] ) ? absint( $event['interval'] ) : 0;
+					$sched    = isset( $event['schedule'] ) ? (string) $event['schedule'] : '';
+					$rows[]   = array(
+						'hook'     => (string) $hook,
+						'owner'    => $owner,
+						'next'     => (int) $timestamp,
+						'repeat'   => $sched && isset( $schedules[ $sched ]['display'] ) ? $schedules[ $sched ]['display'] : ( $interval ? human_time_diff( 0, $interval ) : __( 'Once', 'ajforms' ) ),
+						'args'     => empty( $event['args'] ) ? '' : wp_json_encode( $event['args'] ),
+					);
+				}
+			}
+		}
+		// AJCore family first, then by next run.
+		$rank = function ( $owner ) {
+			return 0 === strpos( $owner, 'AJCore' ) ? 0 : ( 'WordPress' === $owner ? 2 : 1 );
+		};
+		usort(
+			$rows,
+			function ( $a, $b ) use ( $rank ) {
+				return array( $rank( $a['owner'] ), $a['next'] ) <=> array( $rank( $b['owner'] ), $b['next'] );
+			}
+		);
+		$overdue = count( array_filter( $rows, function ( $r ) use ( $now ) { return $r['next'] < $now - 60; } ) );
+		?>
+		<div class="ajforms-settings-card">
+			<div class="ajcore-section-head"><div><h2 style="margin:0;"><?php esc_html_e( 'Scheduled Jobs', 'ajforms' ); ?></h2></div>
+				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ) ) ); ?></span>
+			</div>
+			<table class="widefat striped" style="margin-top:10px;">
+				<thead><tr><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th><?php esc_html_e( 'From', 'ajforms' ); ?></th><th><?php esc_html_e( 'Next run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Repeats', 'ajforms' ); ?></th><th><?php esc_html_e( 'Args', 'ajforms' ); ?></th></tr></thead>
+				<tbody>
+					<?php if ( empty( $rows ) ) : ?>
+						<tr><td colspan="5"><?php esc_html_e( 'No scheduled jobs.', 'ajforms' ); ?></td></tr>
+					<?php endif; ?>
+					<?php foreach ( $rows as $row ) : ?>
+						<?php $late = $row['next'] < $now - 60; ?>
+						<tr>
+							<td><code><?php echo esc_html( $row['hook'] ); ?></code></td>
+							<td><?php echo esc_html( $row['owner'] ); ?></td>
+							<td style="white-space:nowrap;<?php echo $late ? 'color:#b91c1c;font-weight:600;' : ''; ?>">
+								<?php echo esc_html( wp_date( 'M j, g:i a', $row['next'] ) ); ?>
+								<span class="description">(<?php echo esc_html( $late ? sprintf( __( '%s overdue', 'ajforms' ), human_time_diff( $row['next'], $now ) ) : sprintf( __( 'in %s', 'ajforms' ), human_time_diff( $now, $row['next'] ) ) ); ?>)</span>
+							</td>
+							<td><?php echo esc_html( $row['repeat'] ); ?></td>
+							<td><?php if ( '' !== $row['args'] ) : ?><code style="font-size:11px;"><?php echo esc_html( mb_strimwidth( $row['args'], 0, 80, '…' ) ); ?></code><?php endif; ?></td>
+						</tr>
+					<?php endforeach; ?>
+				</tbody>
+			</table>
+		</div>
+		<?php
+	}
+
 	private function display_portal_sync_tab() {
 		global $wpdb;
 		$pdb = $this->get_pdb();
@@ -32303,6 +32385,11 @@ class AJForms_Admin {
 			'icon'  => 'admin-site-alt3',
 			'group' => $system_group,
 		);
+		$sections['scheduled-jobs'] = array(
+			'label' => __( 'Scheduled Jobs', 'ajforms' ),
+			'icon'  => 'clock',
+			'group' => $system_group,
+		);
 
 		// Link-out entries (anything with 'cp_section') have no inline content on this page — only
 		// 'general'/'spam'/'integrations'/'payments'/'auth'/'update' actually render here.
@@ -32552,6 +32639,8 @@ class AJForms_Admin {
 							<?php $this->display_portal_calendar_settings_tab(); ?>
 						<?php elseif ( 'shared-db' === $section ) : ?>
 							<?php $this->display_portal_shared_db_settings_tab(); ?>
+						<?php elseif ( 'scheduled-jobs' === $section ) : ?>
+							<?php $this->display_scheduled_jobs_section(); ?>
 						<?php elseif ( 'email-templates' === $section ) : ?>
 							<?php $this->display_email_templates_settings_section(); ?>
 						<?php elseif ( 'db-schema' === $section ) : ?>
