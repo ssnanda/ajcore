@@ -25445,6 +25445,22 @@ class AJForms_Admin {
 			<?php if ( isset( $_GET['portal-error'] ) ) : ?>
 				<div class="notice notice-error inline"><p><?php echo esc_html( sanitize_text_field( wp_unslash( $_GET['portal-error'] ) ) ); ?></p></div>
 			<?php endif; ?>
+			<form method="post" class="ajcore-sync-schedule" style="display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;margin:12px 0;padding:10px 12px;border:1px solid #dbe7f3;border-radius:10px;background:#f8fafc;">
+				<?php wp_nonce_field( 'ajcore_save_portal_sync_settings', 'ajcore_portal_sync_settings_nonce' ); ?>
+				<strong><?php esc_html_e( 'Schedule', 'ajforms' ); ?></strong>
+				<label><input type="checkbox" name="sync_enabled" value="1" <?php checked( ! empty( $settings['enabled'] ) ); ?>> <?php esc_html_e( 'Enabled', 'ajforms' ); ?></label>
+				<select name="sync_frequency" aria-label="<?php esc_attr_e( 'Frequency', 'ajforms' ); ?>">
+					<?php foreach ( $frequencies as $frequency_key => $frequency_label ) : ?>
+						<option value="<?php echo esc_attr( $frequency_key ); ?>" <?php selected( $settings['frequency'], $frequency_key ); ?>><?php echo esc_html( $frequency_label ); ?></option>
+					<?php endforeach; ?>
+				</select>
+				<?php // Order matters: Products, Customers, Subscriptions, then Invoices / Charges; the automatic run uses this order. ?>
+				<?php foreach ( $jobs as $job_key => $job_label ) : ?>
+					<label><input type="checkbox" name="sync_jobs[]" value="<?php echo esc_attr( $job_key ); ?>" <?php checked( in_array( $job_key, $settings['jobs'], true ) ); ?>> <?php echo esc_html( $job_label ); ?></label>
+				<?php endforeach; ?>
+				<button type="submit" class="button button-primary"><?php esc_html_e( 'Save Schedule', 'ajforms' ); ?></button>
+				<span class="description" style="flex-basis:100%;margin:0;"><?php echo esc_html( sprintf( __( 'Next: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) . ( $last_run ? ' · ' . sprintf( __( 'Last: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) : '' ) ); ?></span>
+			</form>
 			<div class="ajforms-settings-inline-actions">
 				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d customers cached', 'ajforms' ), $cache_counts['customers'] ) ); ?></span>
 				<span class="ajforms-settings-pill"><?php echo esc_html( sprintf( __( '%d products cached', 'ajforms' ), $cache_counts['products'] ) ); ?></span>
@@ -25537,8 +25553,8 @@ class AJForms_Admin {
 			</details>
 		</div>
 
-		<div class="ajforms-settings-card">
-			<h3><?php esc_html_e( 'AJ Core Tables', 'ajforms' ); ?></h3>
+		<details class="ajforms-settings-card">
+			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'AJ Core Tables', 'ajforms' ); ?></h3></summary>
 			<p><?php esc_html_e( 'AJ Core-owned tables use wp_aj_forms_*, wp_aj_portal_*, wp_aj_crm_*, wp_aj_auto_*, and wp_aj_auth_* naming. Stripe rebuildable cache remains under wp_aj_portal_stripe_* because it powers the client portal. Local AJ Core state is stored separately so resets do not wipe portal access or service usage decisions.', 'ajforms' ); ?></p>
 			<form method="post" style="margin:0 0 12px;">
 				<?php wp_nonce_field( 'ajcore_tables_backup', 'ajcore_tables_backup_nonce' ); ?>
@@ -25560,11 +25576,12 @@ class AJForms_Admin {
 					<?php endforeach; ?>
 				</tbody>
 			</table>
-		</div>
+		</details>
 
-		<form method="post" class="ajforms-settings-card" onsubmit="return window.confirm('<?php echo esc_js( __( 'Run AJ Core Client Portal master reset? This deletes rebuildable Stripe product/subscription/transaction cache, generated billing ledger rows, generated service snapshots, and sync history. It keeps WordPress users, portal mappings/access, files, compliance items, service requests, service usage states, forms, leads, and plugin settings.', 'ajforms' ) ); ?>');">
+		<details class="ajforms-settings-card">
+		<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Master Reset', 'ajforms' ); ?></h3></summary>
+		<form method="post" onsubmit="return window.confirm('<?php echo esc_js( __( 'Run AJ Core Client Portal master reset? This deletes rebuildable Stripe product/subscription/transaction cache, generated billing ledger rows, generated service snapshots, and sync history. It keeps WordPress users, portal mappings/access, files, compliance items, service requests, service usage states, forms, leads, and plugin settings.', 'ajforms' ) ); ?>');">
 			<?php wp_nonce_field( 'ajcore_portal_master_reset', 'ajcore_portal_master_reset_nonce' ); ?>
-			<h3><?php esc_html_e( 'Master Reset', 'ajforms' ); ?></h3>
 			<p><?php esc_html_e( 'Use this when local portal sync/cache data is bad and you want to sync fresh from Stripe.', 'ajforms' ); ?></p>
 			<p class="description"><?php esc_html_e( 'Deletes rebuildable Stripe cache, generated ledger rows, generated service snapshots, and sync history. Keeps durable customer lifecycle state, portal access/mappings, service usage states such as Used, manual charges, forms, leads, files, compliance items, service requests, WordPress users, and settings.', 'ajforms' ); ?></p>
 			<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:16px 0;">
@@ -25600,39 +25617,7 @@ class AJForms_Admin {
 			<p><label><input type="checkbox" name="ajcore_backup_before_reset" value="1" checked> <?php esc_html_e( 'Create AJ Core table backup before reset', 'ajforms' ); ?></label></p>
 			<?php submit_button( __( 'MASTER RESET', 'ajforms' ), 'delete', 'submit', false ); ?>
 		</form>
-
-		<form method="post" class="ajforms-settings-card">
-			<?php wp_nonce_field( 'ajcore_save_portal_sync_settings', 'ajcore_portal_sync_settings_nonce' ); ?>
-			<h3><?php esc_html_e( 'Schedule Syncs', 'ajforms' ); ?></h3>
-			<table class="form-table" role="presentation">
-				<tr>
-					<th scope="row"><?php esc_html_e( 'Enable schedule', 'ajforms' ); ?></th>
-					<td><label><input type="checkbox" name="sync_enabled" value="1" <?php checked( ! empty( $settings['enabled'] ) ); ?>> <?php esc_html_e( 'Run selected syncs automatically with WP-Cron.', 'ajforms' ); ?></label></td>
-				</tr>
-				<tr>
-					<th scope="row"><?php esc_html_e( 'Frequency', 'ajforms' ); ?></th>
-					<td>
-						<select name="sync_frequency">
-							<?php foreach ( $frequencies as $frequency_key => $frequency_label ) : ?>
-								<option value="<?php echo esc_attr( $frequency_key ); ?>" <?php selected( $settings['frequency'], $frequency_key ); ?>><?php echo esc_html( $frequency_label ); ?></option>
-							<?php endforeach; ?>
-						</select>
-						<p class="description"><?php echo esc_html( sprintf( __( 'Next scheduled run: %s', 'ajforms' ), $this->get_portal_sync_next_run_label() ) ); ?></p>
-						<?php if ( $last_run ) : ?><p class="description"><?php echo esc_html( sprintf( __( 'Last completed run: %s', 'ajforms' ), $this->format_site_datetime( $last_run ) ) ); ?></p><?php endif; ?>
-					</td>
-				</tr>
-				<tr>
-					<th scope="row"><?php esc_html_e( 'Sync jobs', 'ajforms' ); ?></th>
-					<td>
-						<?php foreach ( $jobs as $job_key => $job_label ) : ?>
-							<label style="display:block;margin:0 0 8px;"><input type="checkbox" name="sync_jobs[]" value="<?php echo esc_attr( $job_key ); ?>" <?php checked( in_array( $job_key, $settings['jobs'], true ) ); ?>> <?php echo esc_html( $job_label ); ?></label>
-						<?php endforeach; ?>
-						<p class="description"><?php esc_html_e( 'Recommended order is Products, Customers, Stripe Subscriptions, then Invoices / Charges. The automatic run uses this same order.', 'ajforms' ); ?></p>
-					</td>
-				</tr>
-			</table>
-			<?php submit_button( __( 'Save Sync Schedule', 'ajforms' ) ); ?>
-		</form>
+		</details>
 
 		<?php
 		// Live-ish history: while a job from the last 30 minutes is still 'started', reload every
@@ -25657,8 +25642,8 @@ class AJForms_Admin {
 		}, <?php echo $sync_running ? 10000 : 5000; ?>);
 		</script>
 		<?php endif; ?>
-		<div class="ajforms-settings-card">
-			<h3><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— running, refreshes every 10s', 'ajforms' ); ?></span><?php endif; ?></h3>
+		<details class="ajforms-settings-card" open>
+			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— running, refreshes every 10s', 'ajforms' ); ?></span><?php endif; ?></h3></summary>
 			<table class="widefat striped">
 				<thead>
 					<tr>
@@ -25724,7 +25709,7 @@ class AJForms_Admin {
 					<?php endif; ?>
 				</tbody>
 			</table>
-		</div>
+		</details>
 		<?php
 	}
 
