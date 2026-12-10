@@ -25763,33 +25763,39 @@ class AJForms_Admin {
 		?>
 		<div class="ajforms-settings-card">
 			<?php if ( isset( $_GET['cron-removed'] ) && '' !== $_GET['cron-removed'] ) : ?>
-				<div class="notice notice-success inline"><p><?php echo esc_html( sprintf( __( 'Removed %s. If its plugin is still active it may schedule it again.', 'ajforms' ), sanitize_text_field( wp_unslash( $_GET['cron-removed'] ) ) ) ); ?></p></div>
+				<div class="notice notice-success inline"><p><?php echo esc_html( sprintf( __( 'Unscheduled %s. If its plugin is still active it will usually schedule it again.', 'ajforms' ), sanitize_text_field( wp_unslash( $_GET['cron-removed'] ) ) ) ); ?></p></div>
 			<?php elseif ( ! empty( $_GET['cron-error'] ) ) : ?>
 				<div class="notice notice-error inline"><p><?php esc_html_e( 'Job not removed: it already ran or changed. Reload and try again.', 'ajforms' ); ?></p></div>
 			<?php endif; ?>
 			<div class="ajcore-section-head"><div><h2 style="margin:0;"><?php esc_html_e( 'Scheduled Jobs', 'ajforms' ); ?></h2></div>
 				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · %5$d no handler · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ), $orphans ) ); ?><?php if ( $since ) : ?> · <?php echo esc_html( sprintf( __( 'runs tracked since %s', 'ajforms' ), wp_date( 'M j, g:i a', $since ) ) ); ?><?php endif; ?>
-<?php if ( $running_now ) : ?> · <strong style="color:#1e40af;"><?php echo esc_html( sprintf( _n( '%d running now', '%d running now', $running_now, 'ajforms' ), $running_now ) ); ?></strong><?php endif; ?></span>
+<span id="ajcore-cron-shown" style="font-weight:600;"></span><?php if ( $running_now ) : ?> · <strong style="color:#1e40af;"><?php echo esc_html( sprintf( _n( '%d running now', '%d running now', $running_now, 'ajforms' ), $running_now ) ); ?></strong><?php endif; ?></span>
 			</div>
-			<div id="ajcore-cron-filters" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:10px;">
-				<button type="button" class="button button-small is-active" data-freq=""><?php echo esc_html( sprintf( __( 'All %d', 'ajforms' ), count( $rows ) ) ); ?></button>
-				<?php foreach ( $freq_labels as $fk => $fl ) : ?>
-					<?php if ( $freq_counts[ $fk ] ) : ?>
-						<button type="button" class="button button-small" data-freq="<?php echo esc_attr( $fk ); ?>"><?php echo esc_html( $fl . ' ' . $freq_counts[ $fk ] ); ?></button>
-					<?php endif; ?>
-				<?php endforeach; ?>
-				<select id="ajcore-cron-from" style="min-height:24px;line-height:1;font-size:12px;">
-					<option value=""><?php esc_html_e( 'From: all', 'ajforms' ); ?></option>
-					<?php foreach ( $from_counts as $fo => $fc ) : ?>
-						<option value="<?php echo esc_attr( $fo ); ?>"><?php echo esc_html( $fo . ' (' . $fc . ')' ); ?></option>
-					<?php endforeach; ?>
-				</select>
-				<label style="font-size:12px;<?php echo $problems ? 'color:#b91c1c;font-weight:600;' : ''; ?>"><input type="checkbox" id="ajcore-cron-problems" <?php checked( $only_bad ); ?>> <?php echo esc_html( sprintf( __( 'Problems only (%d)', 'ajforms' ), $problems ) ); ?></label>
-				<span id="ajcore-cron-shown" class="description" style="margin-left:auto;"></span>
-			</div>
-			<style>#ajcore-cron-filters .button.is-active{background:#111827;border-color:#111827;color:#fff;}</style>
-			<table class="widefat striped" style="margin-top:10px;">
-				<thead><tr><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th><?php esc_html_e( 'From', 'ajforms' ); ?></th><th><?php esc_html_e( 'Last run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Status', 'ajforms' ); ?></th><th><?php esc_html_e( 'Next run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Repeats', 'ajforms' ); ?></th><th><?php esc_html_e( 'Args', 'ajforms' ); ?></th><th></th></tr></thead>
+			<style>#ajcore-cron-table thead th{vertical-align:top;}#ajcore-cron-table thead select,#ajcore-cron-table thead input{display:block;width:100%;max-width:220px;margin-top:4px;font-size:12px;font-weight:400;min-height:26px;}</style>
+			<table id="ajcore-cron-table" class="widefat striped" style="margin-top:10px;">
+				<thead><tr>
+					<th><?php esc_html_e( 'Job', 'ajforms' ); ?><input type="search" data-filter="hook" placeholder="<?php esc_attr_e( 'Search…', 'ajforms' ); ?>"></th>
+					<th><?php esc_html_e( 'From', 'ajforms' ); ?>
+						<select data-filter="from"><option value=""><?php esc_html_e( 'All', 'ajforms' ); ?></option>
+							<?php foreach ( $from_counts as $fo => $fc ) : ?><option value="<?php echo esc_attr( $fo ); ?>"><?php echo esc_html( $fo . ' (' . $fc . ')' ); ?></option><?php endforeach; ?>
+						</select></th>
+					<th><?php esc_html_e( 'Last run', 'ajforms' ); ?>
+						<select data-filter="ran"><option value=""><?php esc_html_e( 'All', 'ajforms' ); ?></option><option value="1"><?php esc_html_e( 'Has run', 'ajforms' ); ?></option><option value="0"><?php esc_html_e( 'Not run yet', 'ajforms' ); ?></option></select></th>
+					<th><?php esc_html_e( 'Status', 'ajforms' ); ?>
+						<select data-filter="status"><option value=""><?php esc_html_e( 'All', 'ajforms' ); ?></option>
+							<option value="problem" <?php selected( $only_bad ); ?>><?php echo esc_html( sprintf( __( 'Problems (%d)', 'ajforms' ), $problems ) ); ?></option>
+							<?php foreach ( $status_ui as $sk => $su ) : ?><option value="<?php echo esc_attr( $sk ); ?>"><?php echo esc_html( $su[0] ); ?></option><?php endforeach; ?>
+							<option value="orphan"><?php esc_html_e( 'No handler', 'ajforms' ); ?></option>
+						</select></th>
+					<th><?php esc_html_e( 'Next run', 'ajforms' ); ?>
+						<select data-filter="sched"><option value=""><?php esc_html_e( 'All', 'ajforms' ); ?></option><option value="overdue"><?php esc_html_e( 'Overdue', 'ajforms' ); ?></option><option value="hour"><?php esc_html_e( 'Within an hour', 'ajforms' ); ?></option><option value="none"><?php esc_html_e( 'Not scheduled', 'ajforms' ); ?></option></select></th>
+					<th><?php esc_html_e( 'Repeats', 'ajforms' ); ?>
+						<select data-filter="freq"><option value=""><?php esc_html_e( 'All', 'ajforms' ); ?></option>
+							<?php foreach ( $freq_labels as $fk => $fl ) : ?><?php if ( $freq_counts[ $fk ] ) : ?><option value="<?php echo esc_attr( $fk ); ?>"><?php echo esc_html( $fl . ' (' . $freq_counts[ $fk ] . ')' ); ?></option><?php endif; ?><?php endforeach; ?>
+						</select></th>
+					<th><?php esc_html_e( 'Args', 'ajforms' ); ?></th>
+					<th></th>
+				</tr></thead>
 				<tbody>
 					<?php if ( empty( $rows ) ) : ?>
 						<tr><td colspan="8"><?php esc_html_e( 'No scheduled jobs.', 'ajforms' ); ?></td></tr>
@@ -25799,7 +25805,7 @@ class AJForms_Admin {
 						$late = $row['next'] && $row['next'] < $now - 60;
 						$run  = $row['run'];
 						?>
-						<tr data-freq="<?php echo esc_attr( $row['freq'] ); ?>" data-from="<?php echo esc_attr( $row['owner'] ); ?>" data-problem="<?php echo $row['problem'] ? '1' : '0'; ?>" <?php echo 'running' === $row['status'] ? 'style="background:#eff6ff;"' : ''; ?>>
+						<tr data-freq="<?php echo esc_attr( $row['freq'] ); ?>" data-from="<?php echo esc_attr( $row['owner'] ); ?>" data-hook="<?php echo esc_attr( $row['hook'] ); ?>" data-ran="<?php echo empty( $run['start'] ) ? '0' : '1'; ?>" data-status="<?php echo esc_attr( trim( $row['status'] . ( $row['problem'] ? ' problem' : '' ) . ( $row['orphan'] ? ' orphan' : '' ) ) ); ?>" data-sched="<?php echo esc_attr( ! $row['next'] ? 'none' : ( $late ? 'overdue' : ( $row['next'] - $now <= HOUR_IN_SECONDS ? 'hour' : 'later' ) ) ); ?>" <?php echo 'running' === $row['status'] ? 'style="background:#eff6ff;"' : ''; ?>>
 							<td><code><?php echo esc_html( $row['hook'] ); ?></code><?php if ( $row['orphan'] ) : ?> <span class="ajcore-status-pill off" style="background:#fee2e2;color:#b91c1c;" title="<?php esc_attr_e( 'Nothing on this site handles this job: it fires but does nothing. Usually left behind by a removed or renamed plugin. (A few plugins only attach their handler during cron runs.)', 'ajforms' ); ?>"><?php esc_html_e( 'No handler', 'ajforms' ); ?></span><?php endif; ?></td>
 							<td><?php echo esc_html( $row['owner'] ); ?></td>
 							<td style="white-space:nowrap;">
@@ -25830,7 +25836,7 @@ class AJForms_Admin {
 								<?php if ( class_exists( 'AJCore_Cron_Monitor' ) && ! $row['next'] && 'running' !== $row['status'] ) : ?>
 									<a class="button button-small" href="<?php echo esc_url( AJCore_Cron_Monitor::remove_url( $row['hook'], 0, array() ) ); ?>" title="<?php esc_attr_e( 'Forget this run record', 'ajforms' ); ?>"><?php esc_html_e( 'Dismiss', 'ajforms' ); ?></a>
 								<?php elseif ( class_exists( 'AJCore_Cron_Monitor' ) && $row['next'] && 'WordPress' !== $row['owner'] ) : ?>
-									<a class="button button-small" style="<?php echo $row['problem'] ? 'background:#dc2626;border-color:#b91c1c;color:#fff;' : ''; ?>" href="<?php echo esc_url( AJCore_Cron_Monitor::remove_url( $row['hook'], $row['next'], $row['raw_args'] ) ); ?>" onclick="return window.confirm('<?php echo esc_js( sprintf( __( 'Remove %s from the schedule? A run already in progress is not interrupted. If its plugin is active it may schedule it again.', 'ajforms' ), $row['hook'] ) ); ?>');"><?php esc_html_e( 'Remove', 'ajforms' ); ?></a>
+									<a class="button button-small" style="<?php echo $row['problem'] ? 'background:#dc2626;border-color:#b91c1c;color:#fff;' : ''; ?>" href="<?php echo esc_url( AJCore_Cron_Monitor::remove_url( $row['hook'], $row['next'], $row['raw_args'] ) ); ?>" onclick="return window.confirm('<?php echo esc_js( sprintf( __( 'Unschedule %s? The job is removed from the schedule entirely (not just one run); run history is kept. A run in progress is not interrupted. If its plugin is still active it will usually schedule it again.', 'ajforms' ), $row['hook'] ) ); ?>');"><?php esc_html_e( 'Unschedule', 'ajforms' ); ?></a>
 								<?php endif; ?>
 							</td>
 						</tr>
@@ -25840,29 +25846,28 @@ class AJForms_Admin {
 		</div>
 		<script>
 		( function () {
-			var bar = document.getElementById( 'ajcore-cron-filters' );
-			if ( ! bar ) { return; }
-			var from = document.getElementById( 'ajcore-cron-from' ), bad = document.getElementById( 'ajcore-cron-problems' ),
-				shown = document.getElementById( 'ajcore-cron-shown' ), freq = '';
-			var rows = bar.parentNode.querySelectorAll( 'tbody tr[data-freq]' );
+			var table = document.getElementById( 'ajcore-cron-table' );
+			if ( ! table ) { return; }
+			var shown = document.getElementById( 'ajcore-cron-shown' );
+			var filters = table.querySelectorAll( 'thead [data-filter]' );
+			var rows = table.querySelectorAll( 'tbody tr[data-freq]' );
 			function apply() {
 				var n = 0;
 				rows.forEach( function ( tr ) {
-					var ok = ( ! freq || tr.dataset.freq === freq ) && ( ! from.value || tr.dataset.from === from.value ) && ( ! bad.checked || '1' === tr.dataset.problem );
+					var ok = true;
+					filters.forEach( function ( f ) {
+						var v = f.value.trim().toLowerCase(), k = f.dataset.filter, d = ( tr.dataset[ k ] || '' ).toLowerCase();
+						if ( ! v ) { return; }
+						if ( 'hook' === k ) { ok = ok && d.indexOf( v ) !== -1; }
+						else if ( 'status' === k ) { ok = ok && d.split( ' ' ).indexOf( v ) !== -1; }
+						else { ok = ok && d === v; }
+					} );
 					tr.style.display = ok ? '' : 'none';
 					n += ok ? 1 : 0;
 				} );
-				shown.textContent = n === rows.length ? '' : n + ' / ' + rows.length + ' shown';
+				shown.textContent = n === rows.length ? '' : n + ' of ' + rows.length + ' shown · ';
 			}
-			bar.querySelectorAll( '[data-freq]' ).forEach( function ( b ) {
-				b.addEventListener( 'click', function () {
-					freq = b.dataset.freq;
-					bar.querySelectorAll( '[data-freq]' ).forEach( function ( x ) { x.classList.toggle( 'is-active', x === b ); } );
-					apply();
-				} );
-			} );
-			from.addEventListener( 'change', apply );
-			bad.addEventListener( 'change', apply );
+			filters.forEach( function ( f ) { f.addEventListener( 'input', apply ); f.addEventListener( 'change', apply ); } );
 			apply();
 		} )();
 		</script>
