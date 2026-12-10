@@ -3655,6 +3655,16 @@ class AJForms_Admin {
 		);
 	}
 
+	/**
+	 * Sync-log cleanup cutoff for a retention window, rounded down to the top of the hour so the
+	 * button label and the actual delete agree. Site-local wall-clock timestamp (as current_time()
+	 * returns), formatted with gmdate(); created_at is stored in the same local time.
+	 */
+	private function get_portal_sync_log_cutoff( $days ) {
+		$local = current_time( 'timestamp' ) - ( absint( $days ) * DAY_IN_SECONDS );
+		return $local - ( $local % HOUR_IN_SECONDS );
+	}
+
 	/** Sync-detail actions that only say "record re-read, nothing changed"; skipped at the default detail level. */
 	private function get_portal_sync_unchanged_actions() {
 		return array( 'updated', 'preserved', 'skipped', 'duplicate_ignored' );
@@ -3696,7 +3706,7 @@ class AJForms_Admin {
 		$params   = array();
 		$cutoff   = '';
 		if ( $settings['log_retention_days'] > 0 ) {
-			$cutoff   = gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - ( $settings['log_retention_days'] * DAY_IN_SECONDS ) );
+			$cutoff   = gmdate( 'Y-m-d H:i:s', $this->get_portal_sync_log_cutoff( $settings['log_retention_days'] ) );
 			$where[]  = 'created_at < %s';
 			$params[] = $cutoff;
 		}
@@ -25437,7 +25447,7 @@ class AJForms_Admin {
 				<?php if ( $sync_owner ) : ?>
 					<a class="button button-primary" href="<?php echo esc_url( $sync_url ); ?>"><?php esc_html_e( 'Run Sync Now', 'ajforms' ); ?></a>
 				<?php endif; ?>
-				<button type="submit" class="button" style="margin-left:auto;background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Removes "nothing changed" entries and anything older than the keep days. Keeps recent changes and failures. Also runs daily after a sync.', 'ajforms' ); ?>"><?php esc_html_e( 'Clean Up Sync Log', 'ajforms' ); ?></button>
+				<button type="submit" id="ajcore-sync-purge-btn" class="button" style="margin-left:auto;background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Deletes sync log entries older than the date shown, plus "nothing changed" entries of any age. Recent changes and failures are kept. Also runs daily after a sync.', 'ajforms' ); ?>"><?php echo esc_html( $settings['log_retention_days'] > 0 ? sprintf( __( 'Clean Up Sync Log Older Than %s', 'ajforms' ), gmdate( 'M j, Y g:i A', $this->get_portal_sync_log_cutoff( $settings['log_retention_days'] ) ) ) : __( 'Clean Up Sync Log', 'ajforms' ) ); ?></button>
 				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete the entire sync log, including recent changes and failures? Customer, billing and Stripe data are not affected.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Delete Entire Sync Log', 'ajforms' ); ?></button>
 			</div>
 			<?php if ( isset( $_GET['portal-sync-settings'] ) ) : ?>
@@ -25464,7 +25474,7 @@ class AJForms_Admin {
 					echo esc_html( sprintf( __( 'Deleted %s sync log entries.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) ) );
 					echo ' ';
 					if ( 'partial' === $sync_notice ) {
-						esc_html_e( 'More remain: click Clean Up Sync Log again.', 'ajforms' );
+						esc_html_e( 'More remain: click the button again.', 'ajforms' );
 					} elseif ( ! empty( $_GET['sync-storage-optimized'] ) ) {
 						esc_html_e( 'Table file rebuilt.', 'ajforms' );
 					}
@@ -25537,6 +25547,19 @@ class AJForms_Admin {
 					timer = setTimeout( save, 800 );
 				} );
 				form.addEventListener( 'submit', function ( e ) { e.preventDefault(); clearTimeout( timer ); save(); } );
+				// Keep the purge button's "Old (Nd+)" label in step with the Keep days field.
+				var days = form.querySelector( '[name="sync_log_retention_days"]' );
+				var purgeBtn = document.getElementById( 'ajcore-sync-purge-btn' );
+				var purgeLabel = '<?php echo esc_js( __( 'Clean Up Sync Log Older Than %s', 'ajforms' ) ); ?>';
+				var siteTz = '<?php echo esc_js( wp_timezone_string() ); ?>';
+				function fmtCutoff( n ) {
+					var d = new Date( Date.now() - n * 86400000 ); d.setMinutes( 0, 0, 0 ); // top of the hour, same as the server-side cutoff
+					var opts = { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' };
+					try { return d.toLocaleString( 'en-US', Object.assign( { timeZone: siteTz }, opts ) ); } catch ( e ) { return d.toLocaleString( 'en-US', opts ); }
+				}
+				if ( days && purgeBtn ) {
+					days.addEventListener( 'input', function () { var n = parseInt( days.value, 10 ) || 0; purgeBtn.textContent = n > 0 ? purgeLabel.replace( '%s', fmtCutoff( n ) ) : '<?php echo esc_js( __( 'Clean Up Sync Log', 'ajforms' ) ); ?>'; } );
+				}
 			} )();
 			</script>
 
