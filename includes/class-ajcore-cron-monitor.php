@@ -166,7 +166,8 @@ class AJCore_Cron_Monitor {
 		$args = isset( $_GET['args'] ) ? json_decode( wp_unslash( $_GET['args'] ), true ) : array(); // phpcs:ignore -- JSON, nonce-checked
 		$args = is_array( $args ) ? $args : array();
 
-		$removed = wp_unschedule_event( $ts, $hook, $args );
+		// ts 0 = a one-off job no longer scheduled: just forget its run record ("Dismiss").
+		$removed = $ts ? wp_unschedule_event( $ts, $hook, $args ) : true;
 		if ( ! wp_next_scheduled( $hook ) ) {
 			$runs = self::get_runs();
 			unset( $runs[ $hook ] );

@@ -25662,6 +25662,7 @@ class AJForms_Admin {
 						'repeat'   => $sched && isset( $schedules[ $sched ]['display'] ) ? $schedules[ $sched ]['display'] : ( $interval ? human_time_diff( 0, $interval ) : __( 'Once', 'ajforms' ) ),
 						'args'     => empty( $event['args'] ) ? '' : wp_json_encode( $event['args'] ),
 						'raw_args' => isset( $event['args'] ) ? (array) $event['args'] : array(),
+						'interval' => $interval,
 						// No callback hooked = the job fires but nothing runs (usually its plugin was
 						// removed or renamed). A few plugins only hook their handler during cron runs.
 						'orphan'   => ! has_action( (string) $hook ),
@@ -25670,6 +25671,37 @@ class AJForms_Admin {
 			}
 		}
 		$runs = class_exists( 'AJCore_Cron_Monitor' ) ? AJCore_Cron_Monitor::get_runs() : array();
+		// One-off jobs (e.g. Run Sync Now = ajcore_manual_sync_run) leave the schedule the moment they
+		// start, so add tracked jobs that are not scheduled but are running or ran in the last 24h.
+		$scheduled_hooks = array_flip( array_column( $rows, 'hook' ) );
+		foreach ( $runs as $run_hook => $run ) {
+			$run_hook = (string) $run_hook;
+			if ( isset( $scheduled_hooks[ $run_hook ] ) ) {
+				continue;
+			}
+			$active = 'running' === ( $run['status'] ?? '' );
+			if ( ! $active && $now - max( (int) ( $run['start'] ?? 0 ), (int) ( $run['end'] ?? 0 ) ) > DAY_IN_SECONDS ) {
+				continue;
+			}
+			$owner = __( 'Other', 'ajforms' );
+			$best  = 0;
+			foreach ( $owners as $prefix => $label ) {
+				if ( 0 === strpos( $run_hook, $prefix ) && strlen( $prefix ) > $best ) {
+					$owner = $label;
+					$best  = strlen( $prefix );
+				}
+			}
+			$rows[] = array(
+				'hook'     => $run_hook,
+				'owner'    => $owner,
+				'next'     => 0, // not scheduled
+				'repeat'   => __( 'One-off', 'ajforms' ),
+				'args'     => '',
+				'raw_args' => array(),
+				'interval' => 0,
+				'orphan'   => false,
+			);
+		}
 		foreach ( $rows as &$row ) {
 			$row['run']    = isset( $runs[ $row['hook'] ] ) ? $runs[ $row['hook'] ] : array();
 			$row['status'] = class_exists( 'AJCore_Cron_Monitor' ) ? AJCore_Cron_Monitor::status_of( $row['run'] ) : '';
@@ -25700,10 +25732,33 @@ class AJForms_Admin {
 		usort(
 			$rows,
 			function ( $a, $b ) use ( $rank ) {
-				return array( $rank( $a['owner'] ), $a['next'] ) <=> array( $rank( $b['owner'] ), $b['next'] );
+				// Running on top, then most recent run first; never-run jobs last, by next run.
+				$ka = array( 'running' === $a['status'] ? 0 : 1, -(int) ( $a['run']['start'] ?? 0 ), $rank( $a['owner'] ), $a['next'] );
+				$kb = array( 'running' === $b['status'] ? 0 : 1, -(int) ( $b['run']['start'] ?? 0 ), $rank( $b['owner'] ), $b['next'] );
+				return $ka <=> $kb;
 			}
 		);
-		$overdue = count( array_filter( $rows, function ( $r ) use ( $now ) { return $r['next'] < $now - 60; } ) );
+		$running_now = count( array_filter( $rows, function ( $r ) { return 'running' === $r['status']; } ) );
+		// Frequency buckets for the filter chips (plugins label the same interval differently).
+		$freq_labels = array(
+			'minute' => __( 'Every minute', 'ajforms' ),
+			'minutes' => __( 'Every few min', 'ajforms' ),
+			'hourly' => __( 'Hourly', 'ajforms' ),
+			'daily'  => __( 'Daily', 'ajforms' ),
+			'weekly' => __( 'Weekly+', 'ajforms' ),
+			'once'   => __( 'One-off', 'ajforms' ),
+		);
+		$freq_counts = array_fill_keys( array_keys( $freq_labels ), 0 );
+		$from_counts = array();
+		foreach ( $rows as &$row ) {
+			$i = (int) $row['interval'];
+			$row['freq'] = ! $i ? 'once' : ( $i <= 60 ? 'minute' : ( $i < HOUR_IN_SECONDS ? 'minutes' : ( $i < 12 * HOUR_IN_SECONDS ? 'hourly' : ( $i <= DAY_IN_SECONDS ? 'daily' : 'weekly' ) ) ) );
+			++$freq_counts[ $row['freq'] ];
+			$from_counts[ $row['owner'] ] = ( $from_counts[ $row['owner'] ] ?? 0 ) + 1;
+		}
+		unset( $row );
+		ksort( $from_counts );
+		$overdue = count( array_filter( $rows, function ( $r ) use ( $now ) { return $r['next'] && $r['next'] < $now - 60; } ) );
 		$orphans = count( array_filter( $rows, function ( $r ) { return $r['orphan']; } ) );
 		?>
 		<div class="ajforms-settings-card">
@@ -25714,8 +25769,25 @@ class AJForms_Admin {
 			<?php endif; ?>
 			<div class="ajcore-section-head"><div><h2 style="margin:0;"><?php esc_html_e( 'Scheduled Jobs', 'ajforms' ); ?></h2></div>
 				<span class="description"><?php echo esc_html( sprintf( __( '%1$d jobs · %2$d overdue · %5$d no handler · WP-Cron %3$s · now %4$s', 'ajforms' ), count( $rows ), $overdue, ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) ? __( 'run by server cron', 'ajforms' ) : __( 'run on page loads', 'ajforms' ), wp_date( 'M j, g:i:s a' ), $orphans ) ); ?><?php if ( $since ) : ?> · <?php echo esc_html( sprintf( __( 'runs tracked since %s', 'ajforms' ), wp_date( 'M j, g:i a', $since ) ) ); ?><?php endif; ?>
-					· <?php if ( $only_bad ) : ?><a href="<?php echo esc_url( $jobs_url ); ?>"><?php esc_html_e( 'Show all', 'ajforms' ); ?></a><?php else : ?><a href="<?php echo esc_url( add_query_arg( 'cron-problems', 1, $jobs_url ) ); ?>" style="<?php echo $problems ? 'color:#b91c1c;font-weight:600;' : ''; ?>"><?php echo esc_html( sprintf( __( 'Problems only (%d)', 'ajforms' ), $problems ) ); ?></a><?php endif; ?></span>
+<?php if ( $running_now ) : ?> · <strong style="color:#1e40af;"><?php echo esc_html( sprintf( _n( '%d running now', '%d running now', $running_now, 'ajforms' ), $running_now ) ); ?></strong><?php endif; ?></span>
 			</div>
+			<div id="ajcore-cron-filters" style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:10px;">
+				<button type="button" class="button button-small is-active" data-freq=""><?php echo esc_html( sprintf( __( 'All %d', 'ajforms' ), count( $rows ) ) ); ?></button>
+				<?php foreach ( $freq_labels as $fk => $fl ) : ?>
+					<?php if ( $freq_counts[ $fk ] ) : ?>
+						<button type="button" class="button button-small" data-freq="<?php echo esc_attr( $fk ); ?>"><?php echo esc_html( $fl . ' ' . $freq_counts[ $fk ] ); ?></button>
+					<?php endif; ?>
+				<?php endforeach; ?>
+				<select id="ajcore-cron-from" style="min-height:24px;line-height:1;font-size:12px;">
+					<option value=""><?php esc_html_e( 'From: all', 'ajforms' ); ?></option>
+					<?php foreach ( $from_counts as $fo => $fc ) : ?>
+						<option value="<?php echo esc_attr( $fo ); ?>"><?php echo esc_html( $fo . ' (' . $fc . ')' ); ?></option>
+					<?php endforeach; ?>
+				</select>
+				<label style="font-size:12px;<?php echo $problems ? 'color:#b91c1c;font-weight:600;' : ''; ?>"><input type="checkbox" id="ajcore-cron-problems" <?php checked( $only_bad ); ?>> <?php echo esc_html( sprintf( __( 'Problems only (%d)', 'ajforms' ), $problems ) ); ?></label>
+				<span id="ajcore-cron-shown" class="description" style="margin-left:auto;"></span>
+			</div>
+			<style>#ajcore-cron-filters .button.is-active{background:#111827;border-color:#111827;color:#fff;}</style>
 			<table class="widefat striped" style="margin-top:10px;">
 				<thead><tr><th><?php esc_html_e( 'Job', 'ajforms' ); ?></th><th><?php esc_html_e( 'From', 'ajforms' ); ?></th><th><?php esc_html_e( 'Last run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Status', 'ajforms' ); ?></th><th><?php esc_html_e( 'Next run', 'ajforms' ); ?></th><th><?php esc_html_e( 'Repeats', 'ajforms' ); ?></th><th><?php esc_html_e( 'Args', 'ajforms' ); ?></th><th></th></tr></thead>
 				<tbody>
@@ -25724,13 +25796,10 @@ class AJForms_Admin {
 					<?php endif; ?>
 					<?php foreach ( $rows as $row ) : ?>
 						<?php
-						if ( $only_bad && ! $row['problem'] ) {
-							continue;
-						}
-						$late = $row['next'] < $now - 60;
+						$late = $row['next'] && $row['next'] < $now - 60;
 						$run  = $row['run'];
 						?>
-						<tr>
+						<tr data-freq="<?php echo esc_attr( $row['freq'] ); ?>" data-from="<?php echo esc_attr( $row['owner'] ); ?>" data-problem="<?php echo $row['problem'] ? '1' : '0'; ?>" <?php echo 'running' === $row['status'] ? 'style="background:#eff6ff;"' : ''; ?>>
 							<td><code><?php echo esc_html( $row['hook'] ); ?></code><?php if ( $row['orphan'] ) : ?> <span class="ajcore-status-pill off" style="background:#fee2e2;color:#b91c1c;" title="<?php esc_attr_e( 'Nothing on this site handles this job: it fires but does nothing. Usually left behind by a removed or renamed plugin. (A few plugins only attach their handler during cron runs.)', 'ajforms' ); ?>"><?php esc_html_e( 'No handler', 'ajforms' ); ?></span><?php endif; ?></td>
 							<td><?php echo esc_html( $row['owner'] ); ?></td>
 							<td style="white-space:nowrap;">
@@ -25748,13 +25817,19 @@ class AJForms_Admin {
 								<?php endif; ?>
 							</td>
 							<td style="white-space:nowrap;<?php echo $late ? 'color:#b91c1c;font-weight:600;' : ''; ?>">
-								<?php echo esc_html( wp_date( 'M j, g:i a', $row['next'] ) ); ?>
-								<span class="description">(<?php echo esc_html( $late ? sprintf( __( '%s overdue', 'ajforms' ), human_time_diff( $row['next'], $now ) ) : sprintf( __( 'in %s', 'ajforms' ), human_time_diff( $now, $row['next'] ) ) ); ?>)</span>
+								<?php if ( $row['next'] ) : ?>
+									<?php echo esc_html( wp_date( 'M j, g:i a', $row['next'] ) ); ?>
+									<span class="description">(<?php echo esc_html( $late ? sprintf( __( '%s overdue', 'ajforms' ), human_time_diff( $row['next'], $now ) ) : sprintf( __( 'in %s', 'ajforms' ), human_time_diff( $now, $row['next'] ) ) ); ?>)</span>
+								<?php else : ?>
+									<span class="description"><?php esc_html_e( 'Not scheduled', 'ajforms' ); ?></span>
+								<?php endif; ?>
 							</td>
 							<td><?php echo esc_html( $row['repeat'] ); ?></td>
 							<td><?php if ( '' !== $row['args'] ) : ?><code style="font-size:11px;"><?php echo esc_html( mb_strimwidth( $row['args'], 0, 80, '…' ) ); ?></code><?php endif; ?></td>
 							<td style="text-align:right;">
-								<?php if ( class_exists( 'AJCore_Cron_Monitor' ) && 'WordPress' !== $row['owner'] ) : ?>
+								<?php if ( class_exists( 'AJCore_Cron_Monitor' ) && ! $row['next'] && 'running' !== $row['status'] ) : ?>
+									<a class="button button-small" href="<?php echo esc_url( AJCore_Cron_Monitor::remove_url( $row['hook'], 0, array() ) ); ?>" title="<?php esc_attr_e( 'Forget this run record', 'ajforms' ); ?>"><?php esc_html_e( 'Dismiss', 'ajforms' ); ?></a>
+								<?php elseif ( class_exists( 'AJCore_Cron_Monitor' ) && $row['next'] && 'WordPress' !== $row['owner'] ) : ?>
 									<a class="button button-small" style="<?php echo $row['problem'] ? 'background:#dc2626;border-color:#b91c1c;color:#fff;' : ''; ?>" href="<?php echo esc_url( AJCore_Cron_Monitor::remove_url( $row['hook'], $row['next'], $row['raw_args'] ) ); ?>" onclick="return window.confirm('<?php echo esc_js( sprintf( __( 'Remove %s from the schedule? A run already in progress is not interrupted. If its plugin is active it may schedule it again.', 'ajforms' ), $row['hook'] ) ); ?>');"><?php esc_html_e( 'Remove', 'ajforms' ); ?></a>
 								<?php endif; ?>
 							</td>
@@ -25763,6 +25838,34 @@ class AJForms_Admin {
 				</tbody>
 			</table>
 		</div>
+		<script>
+		( function () {
+			var bar = document.getElementById( 'ajcore-cron-filters' );
+			if ( ! bar ) { return; }
+			var from = document.getElementById( 'ajcore-cron-from' ), bad = document.getElementById( 'ajcore-cron-problems' ),
+				shown = document.getElementById( 'ajcore-cron-shown' ), freq = '';
+			var rows = bar.parentNode.querySelectorAll( 'tbody tr[data-freq]' );
+			function apply() {
+				var n = 0;
+				rows.forEach( function ( tr ) {
+					var ok = ( ! freq || tr.dataset.freq === freq ) && ( ! from.value || tr.dataset.from === from.value ) && ( ! bad.checked || '1' === tr.dataset.problem );
+					tr.style.display = ok ? '' : 'none';
+					n += ok ? 1 : 0;
+				} );
+				shown.textContent = n === rows.length ? '' : n + ' / ' + rows.length + ' shown';
+			}
+			bar.querySelectorAll( '[data-freq]' ).forEach( function ( b ) {
+				b.addEventListener( 'click', function () {
+					freq = b.dataset.freq;
+					bar.querySelectorAll( '[data-freq]' ).forEach( function ( x ) { x.classList.toggle( 'is-active', x === b ); } );
+					apply();
+				} );
+			} );
+			from.addEventListener( 'change', apply );
+			bad.addEventListener( 'change', apply );
+			apply();
+		} )();
+		</script>
 		<?php
 	}
 
