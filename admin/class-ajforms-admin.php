@@ -3758,7 +3758,7 @@ class AJForms_Admin {
 	private function get_portal_sync_history_storage() {
 		$pdb    = $this->get_pdb();
 		$tables = array( $this->get_portal_sync_log_items_table(), $this->get_portal_sync_logs_table() );
-		$out    = array( 'rows' => 0, 'mb' => 0.0 );
+		$out    = array( 'rows' => 0, 'mb' => 0.0, 'database' => '', 'tables' => array(), 'runs' => 0, 'failed' => 0, 'oldest' => '' );
 		$schema = ! empty( $pdb->dbname ) ? (string) $pdb->dbname : DB_NAME;
 		// MySQL 8 caches these stats for 24h, so a purge wouldn't show until tomorrow. MariaDB
 		// (Hostinger) has no such variable: suppress the error there.
@@ -3767,16 +3767,25 @@ class AJForms_Admin {
 		$pdb->suppress_errors( $suppressed );
 		$rows   = $pdb->get_results(
 			$pdb->prepare(
-				'SELECT table_rows AS est_rows, data_length + index_length + data_free AS bytes FROM information_schema.tables WHERE table_schema = %s AND table_name IN (%s, %s)',
+				'SELECT table_name AS tbl, table_rows AS est_rows, data_length + index_length + data_free AS bytes FROM information_schema.tables WHERE table_schema = %s AND table_name IN (%s, %s)',
 				$schema,
 				$tables[0],
 				$tables[1]
 			)
 		);
+		$out['database'] = $schema;
+		$out['tables']   = array();
 		foreach ( (array) $rows as $row ) {
 			$out['rows'] += absint( $row->est_rows );
 			$out['mb']   += (float) $row->bytes / 1048576;
+			$out['tables'][ (string) $row->tbl ] = array( 'rows' => absint( $row->est_rows ), 'mb' => (float) $row->bytes / 1048576 );
 		}
+		// Run summaries are small (a few per sync), so exact counts are cheap.
+		$logs_table   = $tables[1];
+		$run_stats    = $pdb->get_row( "SELECT COUNT(*) AS runs, SUM(status = 'failed') AS failed, MIN(started_at) AS oldest FROM `{$logs_table}`" );
+		$out['runs']   = $run_stats ? absint( $run_stats->runs ) : 0;
+		$out['failed'] = $run_stats ? absint( $run_stats->failed ) : 0;
+		$out['oldest'] = $run_stats && $run_stats->oldest ? (string) $run_stats->oldest : '';
 		return $out;
 	}
 
@@ -25584,46 +25593,6 @@ class AJForms_Admin {
 			<?php endif; ?>
 		</div>
 
-		<details class="ajforms-settings-card">
-		<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Master Reset', 'ajforms' ); ?></h3></summary>
-		<form method="post" onsubmit="return window.confirm('<?php echo esc_js( __( 'Run AJ Core Client Portal master reset? This deletes rebuildable Stripe product/subscription/transaction cache, generated billing ledger rows, generated service snapshots, and sync history. It keeps WordPress users, portal mappings/access, files, compliance items, service requests, service usage states, forms, leads, and plugin settings.', 'ajforms' ) ); ?>');">
-			<?php wp_nonce_field( 'ajcore_portal_master_reset', 'ajcore_portal_master_reset_nonce' ); ?>
-			<p><?php esc_html_e( 'Use this when local portal sync/cache data is bad and you want to sync fresh from Stripe.', 'ajforms' ); ?></p>
-			<p class="description"><?php esc_html_e( 'Deletes rebuildable Stripe cache, generated ledger rows, generated service snapshots, and sync history. Keeps durable customer lifecycle state, portal access/mappings, service usage states such as Used, manual charges, forms, leads, files, compliance items, service requests, WordPress users, and settings.', 'ajforms' ); ?></p>
-			<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:16px 0;">
-				<div>
-					<h4><?php esc_html_e( 'Master Reset Clears', 'ajforms' ); ?></h4>
-					<table class="widefat striped">
-						<thead><tr><th><?php esc_html_e( 'Table', 'ajforms' ); ?></th><th><?php esc_html_e( 'Scope', 'ajforms' ); ?></th></tr></thead>
-						<tbody>
-							<?php foreach ( $reset_plan['cleared_tables'] as $item ) : ?>
-								<tr>
-									<td><code><?php echo esc_html( $item['table'] ); ?></code></td>
-									<td><?php echo esc_html( $item['scope'] ); ?><br><small><?php echo esc_html( $item['mode'] ); ?></small></td>
-								</tr>
-							<?php endforeach; ?>
-						</tbody>
-					</table>
-				</div>
-				<div>
-					<h4><?php esc_html_e( 'Master Reset Keeps', 'ajforms' ); ?></h4>
-					<table class="widefat striped">
-						<thead><tr><th><?php esc_html_e( 'Table', 'ajforms' ); ?></th><th><?php esc_html_e( 'Scope', 'ajforms' ); ?></th></tr></thead>
-						<tbody>
-							<?php foreach ( $reset_plan['preserved_tables'] as $item ) : ?>
-								<tr>
-									<td><code><?php echo esc_html( $item['table'] ); ?></code></td>
-									<td><?php echo esc_html( $item['scope'] ); ?></td>
-								</tr>
-							<?php endforeach; ?>
-						</tbody>
-					</table>
-				</div>
-			</div>
-			<p><label><input type="checkbox" name="ajcore_backup_before_reset" value="1" checked> <?php esc_html_e( 'Back up the tables being reset first', 'ajforms' ); ?></label></p>
-			<button type="submit" name="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;"><?php esc_html_e( 'MASTER RESET', 'ajforms' ); ?></button>
-		</form>
-		</details>
 
 		<?php
 		// Live-ish history: while a job from the last 30 minutes is still 'started', reload every
@@ -25649,7 +25618,23 @@ class AJForms_Admin {
 		</script>
 		<?php endif; ?>
 		<details class="ajforms-settings-card">
-			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— running, refreshes every 10s', 'ajforms' ); ?></span><?php endif; ?></h3></summary>
+			<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Sync History', 'ajforms' ); ?><?php if ( $sync_running ) : ?> <span class="description" style="font-weight:400;"><?php esc_html_e( '— running, refreshes every 10s', 'ajforms' ); ?></span><?php endif; ?></h3>
+				<?php
+				$history_bits = array(
+					sprintf( _n( '%s run', '%s runs', $sync_storage['runs'], 'ajforms' ), number_format_i18n( $sync_storage['runs'] ) ) . ( $sync_storage['failed'] ? ' (' . sprintf( __( '%s failed', 'ajforms' ), number_format_i18n( $sync_storage['failed'] ) ) . ')' : '' ),
+					sprintf( __( '~%s log entries', 'ajforms' ), number_format_i18n( isset( $sync_storage['tables'][ $this->get_portal_sync_log_items_table() ] ) ? $sync_storage['tables'][ $this->get_portal_sync_log_items_table() ]['rows'] : 0 ) ),
+					sprintf( __( '~%s MB', 'ajforms' ), number_format_i18n( $sync_storage['mb'], 1 ) ),
+				);
+				if ( '' !== $sync_storage['oldest'] ) {
+					$history_bits[] = sprintf( __( 'since %s', 'ajforms' ), $this->format_site_datetime( $sync_storage['oldest'] ) );
+				}
+				if ( $sync_storage['runs'] > 80 ) {
+					$history_bits[] = sprintf( __( 'showing latest %d', 'ajforms' ), 80 ); // matches the LIMIT 80 query above
+				}
+				?>
+				<div class="description" style="margin:4px 0 0 18px;font-weight:400;"><?php echo esc_html( implode( ' · ', $history_bits ) ); ?></div>
+				<div class="description" style="margin:2px 0 0 18px;font-weight:400;"><code><?php echo esc_html( $this->get_portal_sync_logs_table() ); ?></code> <?php esc_html_e( 'runs', 'ajforms' ); ?> · <code><?php echo esc_html( $this->get_portal_sync_log_items_table() ); ?></code> <?php esc_html_e( 'entries', 'ajforms' ); ?> · <?php echo esc_html( sprintf( __( 'database %s', 'ajforms' ), $sync_storage['database'] ) ); ?></div>
+			</summary>
 			<table class="widefat striped">
 				<thead>
 					<tr>
@@ -25715,6 +25700,47 @@ class AJForms_Admin {
 					<?php endif; ?>
 				</tbody>
 			</table>
+		</details>
+
+		<details class="ajforms-settings-card">
+		<summary style="cursor:pointer;"><h3 style="display:inline-block;margin:0;"><?php esc_html_e( 'Master Reset', 'ajforms' ); ?></h3></summary>
+		<form method="post" onsubmit="return window.confirm('<?php echo esc_js( __( 'Run AJ Core Client Portal master reset? This deletes rebuildable Stripe product/subscription/transaction cache, generated billing ledger rows, generated service snapshots, and sync history. It keeps WordPress users, portal mappings/access, files, compliance items, service requests, service usage states, forms, leads, and plugin settings.', 'ajforms' ) ); ?>');">
+			<?php wp_nonce_field( 'ajcore_portal_master_reset', 'ajcore_portal_master_reset_nonce' ); ?>
+			<p><?php esc_html_e( 'Use this when local portal sync/cache data is bad and you want to sync fresh from Stripe.', 'ajforms' ); ?></p>
+			<p class="description"><?php esc_html_e( 'Deletes rebuildable Stripe cache, generated ledger rows, generated service snapshots, and sync history. Keeps durable customer lifecycle state, portal access/mappings, service usage states such as Used, manual charges, forms, leads, files, compliance items, service requests, WordPress users, and settings.', 'ajforms' ); ?></p>
+			<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;margin:16px 0;">
+				<div>
+					<h4><?php esc_html_e( 'Master Reset Clears', 'ajforms' ); ?></h4>
+					<table class="widefat striped">
+						<thead><tr><th><?php esc_html_e( 'Table', 'ajforms' ); ?></th><th><?php esc_html_e( 'Scope', 'ajforms' ); ?></th></tr></thead>
+						<tbody>
+							<?php foreach ( $reset_plan['cleared_tables'] as $item ) : ?>
+								<tr>
+									<td><code><?php echo esc_html( $item['table'] ); ?></code></td>
+									<td><?php echo esc_html( $item['scope'] ); ?><br><small><?php echo esc_html( $item['mode'] ); ?></small></td>
+								</tr>
+							<?php endforeach; ?>
+						</tbody>
+					</table>
+				</div>
+				<div>
+					<h4><?php esc_html_e( 'Master Reset Keeps', 'ajforms' ); ?></h4>
+					<table class="widefat striped">
+						<thead><tr><th><?php esc_html_e( 'Table', 'ajforms' ); ?></th><th><?php esc_html_e( 'Scope', 'ajforms' ); ?></th></tr></thead>
+						<tbody>
+							<?php foreach ( $reset_plan['preserved_tables'] as $item ) : ?>
+								<tr>
+									<td><code><?php echo esc_html( $item['table'] ); ?></code></td>
+									<td><?php echo esc_html( $item['scope'] ); ?></td>
+								</tr>
+							<?php endforeach; ?>
+						</tbody>
+					</table>
+				</div>
+			</div>
+			<p><label><input type="checkbox" name="ajcore_backup_before_reset" value="1" checked> <?php esc_html_e( 'Back up the tables being reset first', 'ajforms' ); ?></label></p>
+			<button type="submit" name="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;"><?php esc_html_e( 'MASTER RESET', 'ajforms' ); ?></button>
+		</form>
 		</details>
 		<?php
 	}
