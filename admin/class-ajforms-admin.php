@@ -25429,8 +25429,8 @@ class AJForms_Admin {
 					<a class="button button-primary" href="<?php echo esc_url( $sync_url ); ?>"><?php esc_html_e( 'Run Sync Now', 'ajforms' ); ?></a>
 				<?php endif; ?>
 				<button type="submit" class="button" form="ajcore-sync-settings-form"><?php esc_html_e( 'Save Settings', 'ajforms' ); ?></button>
-				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Delete history rows past the keep window and unchanged rows, then shrink the table. Also runs daily after a sync.', 'ajforms' ); ?>"><?php esc_html_e( 'Purge History', 'ajforms' ); ?></button>
-				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete ALL sync history detail rows? Run summaries are kept.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Clear History', 'ajforms' ); ?></button>
+				<button type="submit" class="button" style="margin-left:auto;background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="purge" title="<?php esc_attr_e( 'Removes "nothing changed" entries and anything older than the keep days. Keeps recent changes and failures. Also runs daily after a sync.', 'ajforms' ); ?>"><?php esc_html_e( 'Clean Up Sync Log', 'ajforms' ); ?></button>
+				<button type="submit" class="button" style="background:#dc2626;border-color:#b91c1c;color:#fff;" form="ajcore-sync-storage-form" name="ajcore_sync_storage_action" value="all" onclick="return window.confirm('<?php echo esc_js( __( 'Delete the entire sync log, including recent changes and failures? Customer, billing and Stripe data are not affected.', 'ajforms' ) ); ?>');"><?php esc_html_e( 'Delete Entire Sync Log', 'ajforms' ); ?></button>
 			</div>
 			<?php if ( isset( $_GET['portal-sync-settings'] ) ) : ?>
 				<div class="notice notice-success inline"><p><?php esc_html_e( 'Sync settings saved.', 'ajforms' ); ?></p></div>
@@ -25453,10 +25453,10 @@ class AJForms_Admin {
 			<?php if ( 'purged' === $sync_notice || 'partial' === $sync_notice ) : ?>
 				<div class="notice <?php echo 'partial' === $sync_notice ? 'notice-warning' : 'notice-success'; ?> inline"><p>
 					<?php
-					echo esc_html( sprintf( __( 'Deleted %s history rows.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) ) );
+					echo esc_html( sprintf( __( 'Deleted %s sync log entries.', 'ajforms' ), number_format_i18n( isset( $_GET['sync-storage-deleted'] ) ? absint( $_GET['sync-storage-deleted'] ) : 0 ) ) );
 					echo ' ';
 					if ( 'partial' === $sync_notice ) {
-						esc_html_e( 'More remain: click Purge History again.', 'ajforms' );
+						esc_html_e( 'More remain: click Clean Up Sync Log again.', 'ajforms' );
 					} elseif ( ! empty( $_GET['sync-storage-optimized'] ) ) {
 						esc_html_e( 'Table file rebuilt.', 'ajforms' );
 					}
@@ -25486,7 +25486,7 @@ class AJForms_Admin {
 				</div>
 				<div style="display:flex;gap:8px 14px;align-items:center;flex-wrap:wrap;margin:8px 0 0;padding:8px 12px;border:1px solid #dbe7f3;border-radius:10px;background:#f8fafc;">
 					<?php // Detail rows live in the shared portal DB and count toward its hosting quota (see purge_portal_sync_history()). ?>
-					<strong style="min-width:64px;"><?php esc_html_e( 'History', 'ajforms' ); ?></strong>
+					<strong style="min-width:64px;"><?php esc_html_e( 'Sync Log', 'ajforms' ); ?></strong>
 					<select name="sync_log_detail" aria-label="<?php esc_attr_e( 'Detail level', 'ajforms' ); ?>">
 						<option value="changes" <?php selected( $settings['log_detail'], 'changes' ); ?>><?php esc_html_e( 'Log changes & failures', 'ajforms' ); ?></option>
 						<option value="all" <?php selected( $settings['log_detail'], 'all' ); ?>><?php esc_html_e( 'Log everything (large)', 'ajforms' ); ?></option>
