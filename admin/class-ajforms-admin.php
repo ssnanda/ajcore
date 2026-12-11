@@ -34919,56 +34919,10 @@ class AJForms_Admin {
 			}
 		}
 
-		// Fetched once for the whole table (6h-cached, same GitHub lookup the About page's "Update
-		// AJ Core" button uses) so every row can flag itself as outdated without a per-row API call.
-		$latest_update_status = ! empty( $connected_sites ) ? $this->get_update_status() : null;
-		$latest_known_version = ( is_array( $latest_update_status ) && ! empty( $latest_update_status['latest_version'] ) )
-			? $latest_update_status['latest_version']
-			: '';
-		// "Behind" means behind the newest version we know of from ANY source: the latest release,
-		// this site, or any connected site. A release lookup can lag (cached) or be unreachable,
-		// and the Master is often ahead of what is published (e.g. a build deployed locally first).
-		if ( ! empty( $connected_sites ) ) {
-			$known_versions = array( AJFORMS_VERSION );
-			foreach ( $connected_sites as $known_site ) {
-				if ( ! empty( $known_site->ajcore_version ) ) {
-					$known_versions[] = (string) $known_site->ajcore_version;
-				}
-			}
-			foreach ( $known_versions as $known_version ) {
-				if ( preg_match( '/^\d+\.\d+\.\d+/', $known_version ) && ( '' === $latest_known_version || version_compare( $known_version, $latest_known_version, '>' ) ) ) {
-					$latest_known_version = $known_version;
-				}
-			}
-		}
-		// Same "newest we know of" rule for each add-on: its latest GitHub release (6h-cached),
-		// this site, or any connected site that reports it.
-		$latest_addon_versions = array();
-		if ( ! empty( $connected_sites ) ) {
-			$addon_candidates = array();
-			foreach ( array_keys( AJCore_Addon_Updates::ADDONS ) as $addon_slug ) {
-				$addon_release = AJCore_Addon_Updates::latest_release( $addon_slug );
-				$addon_candidates[ $addon_slug ] = is_wp_error( $addon_release ) ? array() : array( $addon_release['version'] );
-			}
-			foreach ( AJCore_Addon_Updates::installed_versions() as $addon_slug => $addon_version ) {
-				$addon_candidates[ $addon_slug ][] = $addon_version;
-			}
-			foreach ( $connected_sites as $known_site ) {
-				$known_addons = isset( $known_site->addon_versions ) ? json_decode( (string) $known_site->addon_versions, true ) : array();
-				foreach ( is_array( $known_addons ) ? $known_addons : array() as $addon_slug => $addon_version ) {
-					if ( isset( $addon_candidates[ $addon_slug ] ) ) {
-						$addon_candidates[ $addon_slug ][] = (string) $addon_version;
-					}
-				}
-			}
-			foreach ( $addon_candidates as $addon_slug => $versions ) {
-				foreach ( $versions as $addon_version ) {
-					if ( preg_match( '/^\d+\.\d+\.\d+/', $addon_version ) && ( empty( $latest_addon_versions[ $addon_slug ] ) || version_compare( $addon_version, $latest_addon_versions[ $addon_slug ], '>' ) ) ) {
-						$latest_addon_versions[ $addon_slug ] = $addon_version;
-					}
-				}
-			}
-		}
+		// Newest known version of AJCore and each add-on (shared with the "sites need updates" notice).
+		$latest_versions      = ! empty( $connected_sites ) ? AJCore_Site_Updates::latest_versions( (array) $connected_sites ) : array();
+		$latest_known_version = $latest_versions['ajcore'] ?? '';
+		$latest_addon_versions = $latest_versions;
 		?>
 
 		<?php if ( $is_enabled && ! $shared_db ) : ?>
@@ -35053,17 +35007,7 @@ class AJForms_Admin {
 						$site_is_outdated = ( '' !== $site_version && '' !== $latest_known_version && version_compare( $latest_known_version, $site_version, '>' ) );
 						$site_addons      = isset( $site->addon_versions ) ? json_decode( (string) $site->addon_versions, true ) : array();
 						$site_addons      = is_array( $site_addons ) ? $site_addons : array();
-						// Plugins behind the newest known version on this site; add-ons first, AJCore last
-						// (an AJCore self-update reloads the page).
-						$outdated_plugins = array();
-						foreach ( $site_addons as $addon_slug => $addon_version ) {
-							if ( ! empty( $latest_addon_versions[ $addon_slug ] ) && version_compare( $latest_addon_versions[ $addon_slug ], (string) $addon_version, '>' ) ) {
-								$outdated_plugins[] = $addon_slug;
-							}
-						}
-						if ( $site_is_outdated ) {
-							$outdated_plugins[] = 'ajcore';
-						}
+						$outdated_plugins = AJCore_Site_Updates::behind( $site, $latest_versions );
 						$can_push_updates = ! $sites_from_cache && $is_current_master;
 						if ( ! empty( $site->is_master ) ) {
 							$participation_labels[] = __( 'Master Operations', 'ajforms' );
