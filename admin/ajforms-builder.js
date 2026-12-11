@@ -957,7 +957,7 @@ function initAJFormsBuilder() {
         }
         if (mailProfileInput) {
             var savedProfile = formSchema.settings.mail_profile;
-            mailProfileInput.value = ( 'smtp' === savedProfile || 'smtp2' === savedProfile ) ? savedProfile : 'smtp';
+            mailProfileInput.value = ( 'smtp' === savedProfile || 'smtp2' === savedProfile || 'sendfox' === savedProfile ) ? savedProfile : 'smtp';
         }
         if (notificationReplyToInput) {
             notificationReplyToInput.value = formSchema.settings.notification_reply_to || '';

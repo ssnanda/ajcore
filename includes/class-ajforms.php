@@ -1323,7 +1323,7 @@ class AJForms {
 			return;
 		}
 		$profile = isset( $settings['mail_profile'] ) ? (string) $settings['mail_profile'] : '';
-		ajcore_set_mail_profile( in_array( $profile, array( 'smtp', 'smtp2' ), true ) ? $profile : '' );
+		ajcore_set_mail_profile( in_array( $profile, ajcore_mail_profile_keys(), true ) ? $profile : '' );
 	}
 
 	/** True when this user is a client-portal customer rather than staff — password resets and

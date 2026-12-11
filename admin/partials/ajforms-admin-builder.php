@@ -429,8 +429,9 @@ window.ajFormsInitialData = <?php echo wp_json_encode( $initial_data ); ?>;
 							$mail_profile_labels = array(
 								'smtp'  => ajcore_mail_profile_label( 'smtp', $plugin_settings ),
 								'smtp2' => ajcore_mail_profile_label( 'smtp2', $plugin_settings ),
+								'sendfox' => ajcore_mail_profile_label( 'sendfox', $plugin_settings ),
 							);
-							$mail_profile_current = isset( $initial_data['schema']['settings']['mail_profile'] ) && in_array( $initial_data['schema']['settings']['mail_profile'], array( 'smtp', 'smtp2' ), true )
+							$mail_profile_current = isset( $initial_data['schema']['settings']['mail_profile'] ) && in_array( $initial_data['schema']['settings']['mail_profile'], ajcore_mail_profile_keys(), true )
 								? $initial_data['schema']['settings']['mail_profile']
 								: ajcore_default_mail_profile( $plugin_settings );
 							?>
@@ -440,15 +441,18 @@ window.ajFormsInitialData = <?php echo wp_json_encode( $initial_data ); ?>;
 							$mail_profile_issues = array(
 								'smtp'  => implode( ', ', ajcore_mail_profile_issues( $plugin_settings, 'smtp' ) ),
 								'smtp2' => implode( ', ', ajcore_mail_profile_issues( $plugin_settings, 'smtp2' ) ),
+								'sendfox' => implode( ', ', ajcore_mail_profile_issues( $plugin_settings, 'sendfox' ) ),
 							);
 							?>
 							<div class="wpf-setting-row">
 								<label>Sender SMTP</label>
 								<select id="wpf-form-mail-profile"
 									data-issues-smtp="<?php echo esc_attr( $mail_profile_issues['smtp'] ); ?>"
-									data-issues-smtp2="<?php echo esc_attr( $mail_profile_issues['smtp2'] ); ?>">
+									data-issues-smtp2="<?php echo esc_attr( $mail_profile_issues['smtp2'] ); ?>"
+									data-issues-sendfox="<?php echo esc_attr( $mail_profile_issues['sendfox'] ); ?>">
 									<option value="smtp"<?php selected( $mail_profile_current, 'smtp' ); ?>><?php echo esc_html( $mail_profile_labels['smtp'] ); ?></option>
 									<option value="smtp2"<?php selected( $mail_profile_current, 'smtp2' ); ?>><?php echo esc_html( $mail_profile_labels['smtp2'] ); ?></option>
+									<option value="sendfox"<?php selected( $mail_profile_current, 'sendfox' ); ?>><?php echo esc_html( $mail_profile_labels['sendfox'] ); ?></option>
 								</select>
 								<p id="wpf-form-mail-profile-warning" style="margin:4px 0 0;color:#b45309;font-size:12px;<?php echo '' === $mail_profile_issues[ $mail_profile_current ] ? 'display:none;' : ''; ?>">
 									<?php echo esc_html( '' !== $mail_profile_issues[ $mail_profile_current ] ? sprintf( __( 'Not ready to send: %s', 'ajforms' ), $mail_profile_issues[ $mail_profile_current ] ) : '' ); ?>

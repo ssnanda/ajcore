@@ -5852,7 +5852,7 @@ class AJForms_Admin {
 		$profile_key = '';
 		if ( '' !== $from_email_key ) {
 			$profile_setting = str_replace( '_from_email', '_mail_profile', $from_email_key );
-			if ( ! empty( $settings[ $profile_setting ] ) && in_array( $settings[ $profile_setting ], array( 'smtp', 'smtp2' ), true ) ) {
+			if ( ! empty( $settings[ $profile_setting ] ) && in_array( $settings[ $profile_setting ], ajcore_mail_profile_keys(), true ) ) {
 				$profile_key = (string) $settings[ $profile_setting ];
 			}
 		}
@@ -5898,12 +5898,12 @@ class AJForms_Admin {
 		if ( '' === $profile_from['from_email']
 			&& empty( $settings[ $from_email_key ] )
 			&& in_array( $from_email_key, array_merge( array( 'wp_welcome_from_email' ), array_map( function ( $brand_prefix ) { return $brand_prefix . 'wp_welcome_from_email'; }, $this->get_brand_setting_prefixes() ) ), true ) ) {
-			$prefix = 'smtp2' === $sending_profile ? 'smtp2_' : 'smtp_';
-			if ( '' === trim( (string) $settings[ $prefix . 'host' ] ) ) {
+			$prefix = ajcore_mail_profile_prefix( $sending_profile );
+			if ( ! ajcore_mail_profile_is_set( $settings, $sending_profile ) ) {
 				$prefix = 'smtp_'; // profile 2 routed but unconfigured — the send falls back to 1.
 			}
 			$smtp_username = isset( $settings[ $prefix . 'username' ] ) ? trim( (string) $settings[ $prefix . 'username' ] ) : '';
-			if ( '' !== trim( (string) $settings[ $prefix . 'host' ] ) && ! empty( $settings[ $prefix . 'auth' ] ) && is_email( $smtp_username ) ) {
+			if ( ! empty( $settings[ $prefix . 'host' ] ) && ! empty( $settings[ $prefix . 'auth' ] ) && is_email( $smtp_username ) ) {
 				$from_email = $smtp_username;
 				$email_source = __( 'SMTP username (required for portal welcome; overrides From Email)', 'ajforms' );
 			}
@@ -5975,7 +5975,7 @@ class AJForms_Admin {
 		if ( ! function_exists( 'ajcore_set_mail_profile' ) ) {
 			return;
 		}
-		if ( in_array( $profile_key, array( 'smtp', 'smtp2' ), true ) ) {
+		if ( in_array( $profile_key, ajcore_mail_profile_keys(), true ) ) {
 			ajcore_set_mail_profile( $profile_key );
 			return;
 		}
@@ -7008,8 +7008,8 @@ class AJForms_Admin {
 		$settings   = $this->get_plugin_settings();
 		$brand      = $this->get_lead_brand_context( isset( $row['site_uuid'] ) ? (string) $row['site_uuid'] : '' );
 		$sender     = $this->resolve_email_sender( $settings, $this->get_customer_brand_setting_key( 'lead_followup_from_email', $brand ), $this->get_customer_brand_setting_key( 'lead_followup_from_name', $brand ) );
-		// Staff can pick the SMTP profile for this send: smtp = non-metered, smtp2 = metered. Its From goes with it.
-		if ( in_array( $profile, array( 'smtp', 'smtp2' ), true ) && function_exists( 'ajcore_get_mail_profile_from' ) ) {
+		// Staff can pick the SMTP profile for this send: see ajcore_mail_profile_keys(). Its From goes with it.
+		if ( in_array( $profile, ajcore_mail_profile_keys(), true ) && function_exists( 'ajcore_get_mail_profile_from' ) ) {
 			$pf = ajcore_get_mail_profile_from( $settings, $profile );
 			$sender['profile'] = $profile;
 			if ( ! empty( $pf['from_email'] ) && is_email( $pf['from_email'] ) ) {
@@ -12452,7 +12452,7 @@ class AJForms_Admin {
 				'notification_from_name' => isset( $normalized['settings']['notification_from_name'] ) ? sanitize_text_field( $normalized['settings']['notification_from_name'] ) : ( isset( $plugin_settings['default_from_name'] ) ? $plugin_settings['default_from_name'] : get_bloginfo( 'name' ) ),
 				'notification_from_email' => isset( $normalized['settings']['notification_from_email'] ) ? sanitize_email( $normalized['settings']['notification_from_email'] ) : '',
 				// Which SMTP profile this form's mail uses; '' = the Forms & admin route.
-				'mail_profile'            => isset( $normalized['settings']['mail_profile'] ) && 'smtp2' === $normalized['settings']['mail_profile'] ? 'smtp2' : 'smtp',
+				'mail_profile'            => isset( $normalized['settings']['mail_profile'] ) && in_array( $normalized['settings']['mail_profile'], ajcore_mail_profile_keys(), true ) ? $normalized['settings']['mail_profile'] : 'smtp',
 				'notification_reply_to' => isset( $normalized['settings']['notification_reply_to'] ) ? sanitize_text_field( $normalized['settings']['notification_reply_to'] ) : '',
 				'autoresponder_enabled'   => ! empty( $normalized['settings']['autoresponder_enabled'] ),
 				'autoresponder_subject'   => isset( $normalized['settings']['autoresponder_subject'] ) ? sanitize_text_field( $normalized['settings']['autoresponder_subject'] ) : 'We received your message',
@@ -15029,7 +15029,7 @@ class AJForms_Admin {
 		exit;
 	}
 
-	/** 'smtp' or 'smtp2' from a posted sender-SMTP dropdown; customer-facing templates default to
+	/** Mail profile key from a posted sender dropdown; customer-facing templates default to
 	 *  the metered profile when the field isn't posted (see ajcore_customer_mail_profile()). */
 	private function sanitize_mail_profile_post( $field ) {
 		$default = function_exists( 'ajcore_customer_mail_profile' ) ? ajcore_customer_mail_profile() : 'smtp2';
@@ -15037,7 +15037,7 @@ class AJForms_Admin {
 			return $default;
 		}
 		$value = sanitize_key( wp_unslash( $_POST[ $field ] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
-		return in_array( $value, array( 'smtp', 'smtp2' ), true ) ? $value : $default;
+		return in_array( $value, ajcore_mail_profile_keys(), true ) ? $value : $default;
 	}
 
 	private function handle_settings_save() {
@@ -15086,13 +15086,16 @@ class AJForms_Admin {
 			'smtp_from_name'                 => isset( $_POST['smtp_from_name'] ) ? sanitize_text_field( wp_unslash( $_POST['smtp_from_name'] ) ) : '',
 			'smtp2_from_email'               => isset( $_POST['smtp2_from_email'] ) ? sanitize_email( wp_unslash( $_POST['smtp2_from_email'] ) ) : '',
 			'smtp2_from_name'                => isset( $_POST['smtp2_from_name'] ) ? sanitize_text_field( wp_unslash( $_POST['smtp2_from_name'] ) ) : '',
+			'sendfox_api_key'                => isset( $_POST['sendfox_api_key'] ) ? sanitize_text_field( wp_unslash( $_POST['sendfox_api_key'] ) ) : '', // blank keeps the saved one, below
+			'sendfox_from_email'             => isset( $_POST['sendfox_from_email'] ) ? sanitize_email( wp_unslash( $_POST['sendfox_from_email'] ) ) : '',
+			'sendfox_from_name'              => isset( $_POST['sendfox_from_name'] ) ? sanitize_text_field( wp_unslash( $_POST['sendfox_from_name'] ) ) : '',
 			// Per-email-type sender overrides (…_mail_profile), saved alongside their From keys.
 			'wp_password_reset_mail_profile' => $this->sanitize_mail_profile_post( 'wp_password_reset_mail_profile' ),
 			'wp_welcome_mail_profile'        => $this->sanitize_mail_profile_post( 'wp_welcome_mail_profile' ),
 			'wp_service_status_mail_profile' => $this->sanitize_mail_profile_post( 'wp_service_status_mail_profile' ),
 			'lead_followup_mail_profile'     => $this->sanitize_mail_profile_post( 'lead_followup_mail_profile' ),
 			'ra_authorization_mail_profile'  => $this->sanitize_mail_profile_post( 'ra_authorization_mail_profile' ),
-			'mail_default_profile'           => isset( $_POST['mail_default_profile'] ) && 'smtp2' === sanitize_key( wp_unslash( $_POST['mail_default_profile'] ) ) ? 'smtp2' : ( isset( $_POST['mail_default_profile'] ) ? 'smtp' : ( isset( $current_settings['mail_default_profile'] ) && 'smtp2' === $current_settings['mail_default_profile'] ? 'smtp2' : 'smtp' ) ),
+			'mail_default_profile'           => ajcore_default_mail_profile( isset( $_POST['mail_default_profile'] ) ? array( 'mail_default_profile' => sanitize_key( wp_unslash( $_POST['mail_default_profile'] ) ) ) : $current_settings ),
 			'smtp_username'                  => isset( $_POST['smtp_username'] ) ? sanitize_text_field( wp_unslash( $_POST['smtp_username'] ) ) : '',
 			// Rendered empty on purpose (never echo a stored credential), so an empty POST means
 			// "keep the saved one" — type a new password to replace it.
@@ -15171,7 +15174,7 @@ class AJForms_Admin {
 		// Secret-key inputs are masked (type="password", value="" on every render) and post empty
 		// when the admin leaves them untouched — keep the previously-stored key in that case rather
 		// than overwriting it with blank.
-		foreach ( array( 'stripe_sandbox_secret_key', 'stripe_live_secret_key', 'zoho_mail_client_secret', 'recaptcha_secret_key', 'hcaptcha_secret_key', 'turnstile_secret_key', 'cloudflare_api_token' ) as $secret_field ) {
+		foreach ( array( 'stripe_sandbox_secret_key', 'stripe_live_secret_key', 'zoho_mail_client_secret', 'recaptcha_secret_key', 'hcaptcha_secret_key', 'turnstile_secret_key', 'cloudflare_api_token', 'sendfox_api_key' ) as $secret_field ) {
 			if ( '' === $settings[ $secret_field ] && ! empty( $current_settings[ $secret_field ] ) ) {
 				$settings[ $secret_field ] = sanitize_text_field( (string) $current_settings[ $secret_field ] );
 			}
@@ -15268,7 +15271,7 @@ class AJForms_Admin {
 			// Preserved by their own loop above instead, like the OAuth/university fields.
 			'email-templates' => array( 'wp_password_reset_mail_profile', 'wp_welcome_mail_profile', 'wp_service_status_mail_profile', 'lead_followup_mail_profile', 'ra_authorization_mail_profile', 'wp_email_templates_enabled', 'enable_university_brand_templates', 'wp_password_reset_subject', 'wp_welcome_email_subject', 'wp_service_status_subject', 'lead_followup_email_subject', 'wp_password_reset_heading', 'wp_password_reset_body', 'wp_welcome_heading', 'wp_welcome_body', 'wp_service_status_heading', 'wp_service_status_body', 'lead_followup_heading', 'lead_followup_body', 'wp_password_reset_from_email', 'wp_password_reset_from_name', 'wp_welcome_from_email', 'wp_welcome_from_name', 'wp_service_status_from_email', 'wp_service_status_from_name', 'lead_followup_from_email', 'lead_followup_from_name', 'ra_authorization_subject', 'ra_authorization_heading', 'ra_authorization_body', 'ra_authorization_address', 'ra_authorization_from_email', 'ra_authorization_from_name', 'email_footer_address' ),
 			'spam'         => array( 'honeypot_enabled', 'content_filter_block_non_latin', 'content_filter_block_links', 'content_filter_blocked_email_domains', 'spam_challenge_provider', 'recaptcha_site_key', 'recaptcha_secret_key', 'hcaptcha_site_key', 'hcaptcha_secret_key', 'turnstile_site_key', 'turnstile_secret_key', 'cloudflare_api_token', 'cloudflare_account_id', 'cloudflare_zone_id' ),
-			'email'        => array( 'mail_mode', 'smtp_host', 'smtp_port', 'smtp_encryption', 'smtp_auth', 'smtp_username', 'smtp_password', 'smtp_envelope_from_username', 'smtp_label', 'smtp2_label', 'smtp2_host', 'smtp2_port', 'smtp2_encryption', 'smtp2_auth', 'smtp2_username', 'smtp2_password', 'smtp2_envelope_from_username', 'smtp_from_email', 'smtp_from_name', 'smtp2_from_email', 'smtp2_from_name', 'mail_default_profile' ),
+			'email'        => array( 'mail_mode', 'smtp_host', 'smtp_port', 'smtp_encryption', 'smtp_auth', 'smtp_username', 'smtp_password', 'smtp_envelope_from_username', 'smtp_label', 'smtp2_label', 'smtp2_host', 'smtp2_port', 'smtp2_encryption', 'smtp2_auth', 'smtp2_username', 'smtp2_password', 'smtp2_envelope_from_username', 'smtp_from_email', 'smtp_from_name', 'smtp2_from_email', 'smtp2_from_name', 'sendfox_api_key', 'sendfox_from_email', 'sendfox_from_name', 'mail_default_profile' ),
 			'integrations' => array( 'webhook_url', 'asana_enabled', 'asana_personal_access_token', 'asana_workspace_gid', 'asana_project_gid' ),
 			'payments'     => array( 'stripe_mode', 'stripe_sandbox_publishable_key', 'stripe_sandbox_secret_key', 'stripe_live_publishable_key', 'stripe_live_secret_key', 'stripe_publishable_key', 'stripe_secret_key', 'stripe_products_mode', 'stripe_selected_prices', 'stripe_late_fees_enabled', 'stripe_late_fee_type', 'stripe_late_fee_amount', 'stripe_late_fee_grace_days', 'stripe_late_fee_due_days' ),
 			'inbox'        => array( 'zoho_mail_client_id', 'zoho_mail_client_secret', 'zoho_mail_account_email', 'zoho_mail_org_id', 'zoho_mail_group_id', 'zoho_mail_data_center' ),
@@ -20475,7 +20478,13 @@ class AJForms_Admin {
 		}
 		$settings = $this->get_plugin_settings();
 		$lines    = array();
-		foreach ( array( 'smtp', 'smtp2' ) as $profile_key ) {
+		foreach ( ajcore_mail_profile_keys() as $profile_key ) {
+			// SendFox is optional: mention it only when something is routed to it.
+			if ( 'sendfox' === $profile_key && ! in_array( 'sendfox', array_filter( $settings, static function ( $value, $key ) {
+				return 'mail_default_profile' === $key || '_mail_profile' === substr( (string) $key, -13 );
+			}, ARRAY_FILTER_USE_BOTH ), true ) ) {
+				continue;
+			}
 			$issues = ajcore_mail_profile_issues( $settings, $profile_key );
 			if ( $issues ) {
 				$lines[] = sprintf( '%s — %s', ajcore_mail_profile_label( $profile_key, $settings ), implode( ', ', $issues ) );
@@ -23276,6 +23285,9 @@ class AJForms_Admin {
 				<div class="ajcm-card">
 					<div class="ajcm-prof-head">
 						<h2 style="margin:0;"><?php echo esc_html( $prof['title'] ); ?></h2>
+						<?php if ( 'smtp2' === $prof['id'] && ( ! $host_set || false !== stripos( (string) $settings[ $k . 'host' ], 'zeptomail' ) ) ) : ?>
+							<a href="https://cpaas.zoho.com" target="_blank" rel="noopener noreferrer" style="font-size:12px;"><?php esc_html_e( 'Open ZeptoMail ↗', 'ajforms' ); ?></a>
+						<?php endif; ?>
 						<label class="ajcm-check ajcm-prof-tag" style="margin:0 0 0 auto;">
 							<input type="radio" name="mail_default_profile" value="<?php echo esc_attr( $prof['id'] ); ?>" <?php checked( $default_profile, $prof['id'] ); ?>>
 							<?php esc_html_e( 'Default', 'ajforms' ); ?>
@@ -23353,6 +23365,54 @@ class AJForms_Admin {
 					</div>
 				</div>
 			<?php endforeach; ?>
+				<?php
+				$sf_constant = defined( 'AJCORE_SENDFOX_API_KEY' ) && '' !== (string) AJCORE_SENDFOX_API_KEY;
+				$sf_set      = ajcore_mail_profile_is_set( $settings, 'sendfox' );
+				$sf_from     = ! empty( $settings['sendfox_from_email'] ) ? $settings['sendfox_from_email'] : ajcore_default_system_from_email();
+				$sf_name     = ! empty( $settings['sendfox_from_name'] ) ? $settings['sendfox_from_name'] : $system_from_name;
+				?>
+				<div class="ajcm-card">
+					<div class="ajcm-prof-head">
+						<h2 style="margin:0;"><?php echo esc_html( ajcore_mail_profile_label( 'sendfox' ) ); ?></h2>
+						<label class="ajcm-check ajcm-prof-tag" style="margin:0 0 0 auto;">
+							<input type="radio" name="mail_default_profile" value="sendfox" <?php checked( $default_profile, 'sendfox' ); ?>>
+							<?php esc_html_e( 'Default', 'ajforms' ); ?>
+						</label>
+					</div>
+					<?php if ( ! $sf_set && 'sendfox' === $default_profile ) : ?>
+						<div class="ajcm-alert"><?php echo esc_html( sprintf( __( 'No API key — mail routed here uses %s', 'ajforms' ), $label1 ) ); ?></div>
+					<?php endif; ?>
+					<div style="margin-top:10px;">
+						<label class="ajcm-label" for="sendfox_api_key"><?php esc_html_e( 'API Key', 'ajforms' ); ?> <a href="https://sendfox.com/account/oauth" target="_blank" rel="noopener noreferrer"><?php esc_html_e( 'Get a key ↗', 'ajforms' ); ?></a></label>
+						<?php if ( $sf_constant ) : ?>
+							<p class="ajcm-hint" style="margin:8px 0 0;">AJCORE_SENDFOX_API_KEY</p>
+						<?php else : ?>
+							<input name="sendfox_api_key" id="sendfox_api_key" type="password" autocomplete="new-password" value="" placeholder="<?php echo $sf_set ? esc_attr__( '•••••••• saved', 'ajforms' ) : ''; ?>">
+						<?php endif; ?>
+					</div>
+					<div class="ajcm-grid" style="margin-top:10px;">
+						<div>
+							<label class="ajcm-label" for="sendfox_from_email"><?php esc_html_e( 'From Email', 'ajforms' ); ?></label>
+							<input name="sendfox_from_email" id="sendfox_from_email" type="text" placeholder="<?php echo esc_attr( ajcore_default_system_from_email() ); ?>" value="<?php echo esc_attr( $settings['sendfox_from_email'] ); ?>">
+							<p class="ajcm-hint"><?php esc_html_e( 'Its domain must be verified in SendFox', 'ajforms' ); ?></p>
+						</div>
+						<div>
+							<label class="ajcm-label" for="sendfox_from_name"><?php esc_html_e( 'From Name', 'ajforms' ); ?></label>
+							<input name="sendfox_from_name" id="sendfox_from_name" type="text" placeholder="<?php echo esc_attr( $system_from_name ); ?>" value="<?php echo esc_attr( $settings['sendfox_from_name'] ); ?>">
+						</div>
+					</div>
+					<div class="ajcm-sends">
+						<span class="ajcm-sends-h"><?php esc_html_e( 'Sends as', 'ajforms' ); ?></span>
+						<code><?php echo esc_html( sprintf( '%s <%s>', $sf_name, $sf_from ) ); ?></code>
+					</div>
+					<div class="ajcm-sends">
+						<span class="ajcm-sends-h"><?php esc_html_e( 'Test this profile', 'ajforms' ); ?></span>
+						<div class="ajcm-row">
+							<input form="ajcm-test-sendfox" type="email" name="test_email_to" value="<?php echo esc_attr( $default_test_to ); ?>" required>
+							<button form="ajcm-test-sendfox" type="submit" class="button" style="white-space:nowrap;"<?php disabled( ! $sf_set ); ?>><?php esc_html_e( 'Send Test', 'ajforms' ); ?></button>
+						</div>
+					</div>
+				</div>
 			</div>
 			<div class="ajcm-actions">
 				<?php submit_button( __( 'Save Settings', 'ajforms' ), 'primary', 'submit', false ); ?>
@@ -23360,7 +23420,7 @@ class AJForms_Admin {
 		</form>
 
 		<?php // Kept outside the settings form (forms can't nest); the cards' inputs join them by id. ?>
-		<?php foreach ( array( 'smtp', 'smtp2' ) as $test_profile ) : ?>
+		<?php foreach ( ajcore_mail_profile_keys() as $test_profile ) : ?>
 			<form method="post" action="<?php echo esc_url( $section_url ); ?>" id="<?php echo esc_attr( 'ajcm-test-' . $test_profile ); ?>">
 				<?php wp_nonce_field( 'ajcore_send_test_email', 'ajcore_send_test_email_nonce' ); ?>
 				<input type="hidden" name="test_email_profile" value="<?php echo esc_attr( $test_profile ); ?>">
@@ -23393,16 +23453,14 @@ class AJForms_Admin {
 		}
 
 		$profile = isset( $_POST['test_email_profile'] ) ? sanitize_key( wp_unslash( $_POST['test_email_profile'] ) ) : '';
-		$profile = in_array( $profile, array( 'smtp', 'smtp2' ), true ) ? $profile : '';
+		$profile = in_array( $profile, ajcore_mail_profile_keys(), true ) ? $profile : '';
 		if ( '' !== $profile && function_exists( 'ajcore_set_mail_profile' ) ) {
 			ajcore_set_mail_profile( $profile );
 		}
 		$settings_now = $this->get_plugin_settings();
 		$used_key     = '' !== $profile ? $profile : ajcore_default_mail_profile( $settings_now );
-		$used_host    = 'smtp2' === $used_key ? trim( (string) $settings_now['smtp2_host'] ) : trim( (string) $settings_now['smtp_host'] );
-		if ( '' === $used_host && 'smtp2' === $used_key ) {
-			$used_host = trim( (string) $settings_now['smtp_host'] );
-		}
+		$used_key     = ajcore_mail_profile_is_set( $settings_now, $used_key ) ? $used_key : 'smtp';
+		$used_host    = 'sendfox' === $used_key ? 'SendFox' : trim( (string) $settings_now[ ajcore_mail_profile_prefix( $used_key ) . 'host' ] );
 
 		$error_message = '';
 		$capture       = static function ( $error ) use ( &$error_message ) {
@@ -29063,7 +29121,7 @@ class AJForms_Admin {
 	/** Show addresses separately from the display name and explain where each comes from. */
 	private function display_email_delivery_details( $settings, $sender, $to, $reply_to = true ) {
 		$smtp_user = isset( $settings['smtp_username'] ) ? trim( (string) $settings['smtp_username'] ) : '';
-		$smtp_on = isset( $settings['mail_mode'] ) && 'smtp' === $settings['mail_mode'] && ! empty( $settings['smtp_host'] );
+		$smtp_on = 'sendfox' !== ( $sender['profile'] ?? '' ) && isset( $settings['mail_mode'] ) && 'smtp' === $settings['mail_mode'] && ! empty( $settings['smtp_host'] );
 		$envelope = $smtp_on && ! empty( $settings['smtp_envelope_from_username'] ) && is_email( $smtp_user ) ? $smtp_user : $sender['from_email'];
 		$fields = array(
 			__( 'From name', 'ajforms' ) => $sender['from_name'],
@@ -29447,6 +29505,7 @@ class AJForms_Admin {
 			$profile_names   = array(
 				'smtp'  => ajcore_mail_profile_label( 'smtp', $settings ),
 				'smtp2' => ajcore_mail_profile_label( 'smtp2', $settings ),
+				'sendfox' => ajcore_mail_profile_label( 'sendfox', $settings ),
 			);
 			$customer_route  = ajcore_customer_mail_profile();
 			$recipient_rules = array(
@@ -29478,8 +29537,8 @@ class AJForms_Admin {
 						?>
 						<?php
 						$panel_override = isset( $settings[ str_replace( '_from_email', '_mail_profile', $type['from_email_key'] ) ] ) ? (string) $settings[ str_replace( '_from_email', '_mail_profile', $type['from_email_key'] ) ] : '';
-						$panel_profile  = in_array( $panel_override, array( 'smtp', 'smtp2' ), true ) ? $panel_override : $customer_route;
-						$panel_pfrom    = ! empty( $settings[ ( 'smtp2' === $panel_profile ? 'smtp2_' : 'smtp_' ) . 'from_email' ] );
+						$panel_profile  = in_array( $panel_override, ajcore_mail_profile_keys(), true ) ? $panel_override : $customer_route;
+						$panel_pfrom    = ! empty( $settings[ ajcore_mail_profile_prefix( $panel_profile ) . 'from_email' ] );
 						$panel_issues   = ajcore_mail_profile_issues( $settings, $panel_profile );
 						?>
 						<?php
@@ -29513,7 +29572,7 @@ class AJForms_Admin {
 									<div class="ajforms-settings-field">
 										<label for="<?php echo esc_attr( $type['from_email_key'] ); ?>"><?php esc_html_e( 'From Email', 'ajforms' ); ?></label>
 										<?php
-										$inherit_prefix = ( 'smtp2' === $panel_profile ? 'smtp2_' : 'smtp_' );
+										$inherit_prefix = ajcore_mail_profile_prefix( $panel_profile );
 										$inherit_email  = ! empty( $settings[ $inherit_prefix . 'from_email' ] ) ? $settings[ $inherit_prefix . 'from_email' ] : ( ! empty( $settings['wp_email_from_email'] ) ? $settings['wp_email_from_email'] : ajcore_default_system_from_email() );
 										$inherit_name   = ! empty( $settings[ $inherit_prefix . 'from_name' ] ) ? $settings[ $inherit_prefix . 'from_name' ] : ( ! empty( $settings['wp_email_from_name'] ) ? $settings['wp_email_from_name'] : wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ) );
 										?>
@@ -29527,14 +29586,15 @@ class AJForms_Admin {
 									<div class="ajforms-settings-field">
 										<?php
 										$profile_key_name = str_replace( '_from_email', '_mail_profile', $type['from_email_key'] );
-										$profile_current  = isset( $settings[ $profile_key_name ] ) && in_array( $settings[ $profile_key_name ], array( 'smtp', 'smtp2' ), true )
+										$profile_current  = isset( $settings[ $profile_key_name ] ) && in_array( $settings[ $profile_key_name ], ajcore_mail_profile_keys(), true )
 											? (string) $settings[ $profile_key_name ]
 											: $customer_route;
 										?>
 										<label for="<?php echo esc_attr( $profile_key_name ); ?>"><?php esc_html_e( 'Sender SMTP', 'ajforms' ); ?></label>
 										<select name="<?php echo esc_attr( $profile_key_name ); ?>" id="<?php echo esc_attr( $profile_key_name ); ?>">
-											<option value="smtp" <?php selected( $profile_current, 'smtp' ); ?>><?php echo esc_html( $profile_names['smtp'] ); ?></option>
-											<option value="smtp2" <?php selected( $profile_current, 'smtp2' ); ?>><?php echo esc_html( $profile_names['smtp2'] ); ?></option>
+											<?php foreach ( $profile_names as $profile_option => $profile_name ) : ?>
+												<option value="<?php echo esc_attr( $profile_option ); ?>" <?php selected( $profile_current, $profile_option ); ?>><?php echo esc_html( $profile_name ); ?></option>
+											<?php endforeach; ?>
 										</select>
 									</div>
 								</div>
@@ -29569,9 +29629,9 @@ class AJForms_Admin {
 									// The envelope this template would actually go out with, for the full-size
 									// preview. Subject/body come from the fields at click time so the modal
 									// shows unsaved edits too.
-									$panel_envelope = $panel_issues || empty( $settings[ ( 'smtp2' === $panel_profile ? 'smtp2_' : 'smtp_' ) . 'envelope_from_username' ] )
+									$panel_envelope = $panel_issues || empty( $settings[ ajcore_mail_profile_prefix( $panel_profile ) . 'envelope_from_username' ] )
 										? $effective['from_email']
-										: ( is_email( (string) $settings[ ( 'smtp2' === $panel_profile ? 'smtp2_' : 'smtp_' ) . 'username' ] ) ? $settings[ ( 'smtp2' === $panel_profile ? 'smtp2_' : 'smtp_' ) . 'username' ] : $effective['from_email'] );
+										: ( is_email( (string) ( $settings[ ajcore_mail_profile_prefix( $panel_profile ) . 'username' ] ?? '' ) ) ? $settings[ ajcore_mail_profile_prefix( $panel_profile ) . 'username' ] : $effective['from_email'] );
 									?>
 									<button type="button" class="button button-small ajf-tpl-preview-open"
 										data-template="<?php echo esc_attr( $type['variant_label'] ); ?>"

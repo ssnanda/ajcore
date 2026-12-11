@@ -3,7 +3,7 @@
  * Plugin Name:       AJ Core
  * Plugin URI:        https://github.com/ssnanda/ajcore
  * Description:       A modular WordPress business toolkit for forms, payments, portals, auth, CRM, and automations.
- * Version: 0.11.100
+ * Version: 0.11.101
  * Author:            IT Spector LLC
  * Author URI:        https://itspector.com
  * Update URI:        false
@@ -18,7 +18,7 @@ if ( ! defined( 'WPINC' ) ) {
 }
 
 if ( ! defined( 'AJCORE_VERSION' ) ) {
-	define( 'AJCORE_VERSION', '0.11.100' );
+	define( 'AJCORE_VERSION', '0.11.101' );
 }
 
 if ( ! defined( 'AJCORE_PLUGIN_DIR' ) ) {
@@ -279,6 +279,10 @@ if ( ! function_exists( 'ajforms_get_settings_defaults' ) ) {
 			'smtp2_envelope_from_username'  => '1',
 			'smtp2_from_email'              => '',
 			'smtp2_from_name'               => '',
+			// Profile 3: SendFox's transactional API (no SMTP server). Unset until a key is entered.
+			'sendfox_api_key'               => '',
+			'sendfox_from_email'            => '',
+			'sendfox_from_name'             => '',
 			// The profile used by anything that doesn't name one: WordPress system mail, and any form
 			// or template saved before profiles existed. Set on the AJ Core Mail screen.
 			'mail_default_profile'          => 'smtp',
@@ -626,6 +630,7 @@ if ( ! function_exists( 'ajcore_get_secret_setting_keys' ) ) {
 			'turnstile_secret_key',
 			'asana_personal_access_token',
 			'cloudflare_api_token',
+			'sendfox_api_key',
 		);
 	}
 }
@@ -2479,6 +2484,34 @@ if ( ! function_exists( 'ajcore_log_outgoing_mail_failed' ) ) {
  * of the database entirely; that constant takes precedence over the stored value.
  */
 if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
+	/** Every mail profile: 'smtp' (non-metered), 'smtp2' (metered), 'sendfox' (SendFox API). */
+	function ajcore_mail_profile_keys() {
+		return array( 'smtp', 'smtp2', 'sendfox' );
+	}
+
+	/** Settings prefix of a profile ('smtp2' => 'smtp2_'); anything unknown reads profile 1. */
+	function ajcore_mail_profile_prefix( $profile_key ) {
+		return ( in_array( $profile_key, ajcore_mail_profile_keys(), true ) ? $profile_key : 'smtp' ) . '_';
+	}
+
+	/** AJCORE_SENDFOX_API_KEY in wp-config.php wins over the saved (encrypted) key. */
+	function ajcore_get_sendfox_api_key( $settings = null ) {
+		if ( defined( 'AJCORE_SENDFOX_API_KEY' ) && '' !== (string) AJCORE_SENDFOX_API_KEY ) {
+			return trim( (string) AJCORE_SENDFOX_API_KEY );
+		}
+		$settings = is_array( $settings ) ? $settings : get_option( 'ajforms_settings', array() );
+		return is_array( $settings ) && ! empty( $settings['sendfox_api_key'] ) ? trim( (string) $settings['sendfox_api_key'] ) : '';
+	}
+
+	/** False = nothing entered yet, so mail routed to this profile falls back to profile 1. */
+	function ajcore_mail_profile_is_set( $settings, $profile_key ) {
+		if ( 'sendfox' === $profile_key ) {
+			return '' !== ajcore_get_sendfox_api_key( $settings );
+		}
+		$host = ajcore_mail_profile_prefix( $profile_key ) . 'host';
+		return '' !== trim( (string) ( isset( $settings[ $host ] ) ? $settings[ $host ] : '' ) );
+	}
+
 	function ajcore_get_smtp_password( $profile_key = 'smtp' ) {
 		$constant = 'smtp2' === $profile_key ? 'AJCORE_SMTP2_PASSWORD' : 'AJCORE_SMTP_PASSWORD';
 		if ( defined( $constant ) && '' !== (string) constant( $constant ) ) {
@@ -2494,16 +2527,16 @@ if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
 	 * Cleared once that send finishes (see the wp_mail_succeeded/failed handlers), so an unmarked
 	 * send always falls back to the category default rather than inheriting the last one's profile.
 	 *
-	 * @param string $profile 'smtp' (profile 1), 'smtp2' (profile 2), or '' to clear.
+	 * @param string $profile One of ajcore_mail_profile_keys(), or '' to clear.
 	 */
 	function ajcore_set_mail_profile( $profile ) {
-		$GLOBALS['ajcore_mail_profile'] = in_array( $profile, array( 'smtp', 'smtp2' ), true ) ? $profile : '';
+		$GLOBALS['ajcore_mail_profile'] = in_array( $profile, ajcore_mail_profile_keys(), true ) ? $profile : '';
 	}
 
 	/** Profile for the send in flight: an explicit mark, else the default profile. */
 	function ajcore_current_mail_profile_key( $settings ) {
 		$marked = isset( $GLOBALS['ajcore_mail_profile'] ) ? (string) $GLOBALS['ajcore_mail_profile'] : '';
-		if ( in_array( $marked, array( 'smtp', 'smtp2' ), true ) ) {
+		if ( in_array( $marked, ajcore_mail_profile_keys(), true ) ) {
 			return $marked;
 		}
 		return ajcore_default_mail_profile( $settings );
@@ -2515,6 +2548,9 @@ if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
 	 * own domain label, so it names whatever you actually point it at.
 	 */
 	function ajcore_mail_profile_label( $profile_key, $settings = null ) {
+		if ( 'sendfox' === $profile_key ) {
+			return __( 'SendFox', 'ajforms' );
+		}
 		$base = 'smtp2' === $profile_key ? __( 'Metered SMTP', 'ajforms' ) : __( 'Non-metered SMTP', 'ajforms' );
 		if ( ! is_array( $settings ) ) {
 			return $base;
@@ -2535,6 +2571,9 @@ if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
 	 * Shared by every screen that names a profile so the warnings can't disagree with each other.
 	 */
 	function ajcore_mail_profile_issues( $settings, $profile_key ) {
+		if ( 'sendfox' === $profile_key ) {
+			return ajcore_mail_profile_is_set( $settings, 'sendfox' ) ? array() : array( __( 'no API key', 'ajforms' ) );
+		}
 		$p        = 'smtp2' === $profile_key ? 'smtp2_' : 'smtp_';
 		$issues   = array();
 		$host     = trim( (string) ( isset( $settings[ $p . 'host' ] ) ? $settings[ $p . 'host' ] : '' ) );
@@ -2576,7 +2615,7 @@ if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
 	/** The profile marked Default on the AJ Core Mail screen. */
 	function ajcore_default_mail_profile( $settings ) {
 		$default = isset( $settings['mail_default_profile'] ) ? (string) $settings['mail_default_profile'] : 'smtp';
-		return 'smtp2' === $default ? 'smtp2' : 'smtp';
+		return in_array( $default, ajcore_mail_profile_keys(), true ) ? $default : 'smtp';
 	}
 
 	/**
@@ -2587,7 +2626,7 @@ if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
 	 * Precedence, highest first: per-email-type override → profile From → System From → site default.
 	 */
 	function ajcore_get_mail_profile_from( $settings, $profile_key ) {
-		$p     = 'smtp2' === $profile_key ? 'smtp2_' : 'smtp_';
+		$p     = ajcore_mail_profile_prefix( $profile_key );
 		// Blank means "whatever this profile can actually send as": the mailbox it authenticates as
 		// when that's an address (Zoho and most mailbox providers only relay their own mailbox), and
 		// this site's donotreply@ when the login is a token rather than an address (ZeptoMail's
@@ -2599,7 +2638,7 @@ if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
 		}
 		// A profile routed to but not configured falls back to profile 1 at send time, so its
 		// sender identity has to fall back in step or the From would name the wrong provider.
-		if ( 'smtp2' === $profile_key && '' === trim( (string) ( isset( $settings['smtp2_host'] ) ? $settings['smtp2_host'] : '' ) ) ) {
+		if ( 'smtp' !== $profile_key && in_array( $profile_key, ajcore_mail_profile_keys(), true ) && ! ajcore_mail_profile_is_set( $settings, $profile_key ) ) {
 			return ajcore_get_mail_profile_from( $settings, 'smtp' );
 		}
 		return array(
@@ -2623,9 +2662,36 @@ if ( ! function_exists( 'ajcore_configure_smtp_mailer' ) ) {
 		);
 	}
 
+	/**
+	 * Before a SendFox send, swaps WordPress's PHPMailer for AJCore_SendFox_Mailer (wp_mail() reuses the global object, so
+	 * this has to happen before it looks). It behaves like the stock one for every other profile.
+	 */
+	function ajcore_prepare_sendfox_mailer( $atts ) {
+		$settings = get_option( 'ajforms_settings', array() );
+		$settings = is_array( $settings ) ? $settings : array();
+		if ( 'sendfox' === ajcore_current_mail_profile_key( $settings ) && ajcore_mail_profile_is_set( $settings, 'sendfox' ) ) {
+			require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-sendfox-mailer.php';
+			global $phpmailer;
+			if ( ! $phpmailer instanceof AJCore_SendFox_Mailer ) {
+				$phpmailer = new AJCore_SendFox_Mailer( true ); // phpcs:ignore WordPress.WP.GlobalVariablesOverride
+				$phpmailer::$validator = static function ( $email ) {
+					return (bool) is_email( $email );
+				};
+			}
+		}
+		return $atts;
+	}
+	add_filter( 'wp_mail', 'ajcore_prepare_sendfox_mailer', 1000 );
+
 	function ajcore_configure_smtp_mailer( $phpmailer ) {
 		$settings = get_option( 'ajforms_settings', array() );
 		$settings = is_array( $settings ) ? $settings : array();
+
+		if ( 'sendfox' === ajcore_current_mail_profile_key( $settings ) && ajcore_mail_profile_is_set( $settings, 'sendfox' ) && class_exists( 'AJCore_SendFox_Mailer', false ) && $phpmailer instanceof AJCore_SendFox_Mailer ) {
+			$phpmailer->Mailer          = 'sendfox'; // PHPMailer then calls sendfoxSend()
+			$phpmailer->sendfox_api_key = ajcore_get_sendfox_api_key( $settings );
+			return;
+		}
 
 		// No mode switch any more: a profile with a host sends over SMTP, a profile without one
 		// leaves WordPress on mail(). See AJ Core Mail, which is SMTP settings only.
