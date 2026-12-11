@@ -23388,6 +23388,9 @@ class AJForms_Admin {
 							<p class="ajcm-hint" style="margin:8px 0 0;">AJCORE_SENDFOX_API_KEY</p>
 						<?php else : ?>
 							<input name="sendfox_api_key" id="sendfox_api_key" type="password" autocomplete="new-password" value="" placeholder="<?php echo $sf_set ? esc_attr__( '•••••••• saved', 'ajforms' ) : ''; ?>">
+							<?php $sf_key_name = AJCore_Extensions::site_client_name(); // same naming as the Rentec and Zoho keys ?>
+							<p class="ajcm-hint"><?php esc_html_e( 'Name it', 'ajforms' ); ?> <code><?php echo esc_html( $sf_key_name ); ?></code>
+								<button type="button" class="button-link" style="font-size:11.5px;" data-copy="<?php echo esc_attr( $sf_key_name ); ?>" onclick="var b=this;navigator.clipboard.writeText(b.dataset.copy).then(function(){b.textContent=<?php echo esc_attr( wp_json_encode( __( 'Copied', 'ajforms' ) ) ); ?>;});"><?php esc_html_e( 'Copy', 'ajforms' ); ?></button></p>
 						<?php endif; ?>
 					</div>
 					<div class="ajcm-grid" style="margin-top:10px;">
@@ -23465,16 +23468,16 @@ class AJForms_Admin {
 		$error_message = '';
 		$capture       = static function ( $error ) use ( &$error_message ) {
 			if ( is_wp_error( $error ) ) {
-				$error_message = $error->get_error_message();
+				$error_message = ajcore_mail_error_detail( $error );
 			}
 		};
-		add_action( 'wp_mail_failed', $capture );
+		add_action( 'wp_mail_failed', $capture, 5 );
 		$sent = wp_mail(
 			$to,
 			sprintf( __( 'Test email from %s', 'ajforms' ), wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES ) ),
 			sprintf( __( "This is a test email sent from AJ Core on %1\$s (%2\$s).\n\nIf you received it, outgoing mail from this site is working.", 'ajforms' ), home_url( '/' ), current_time( 'mysql' ) )
 		);
-		remove_action( 'wp_mail_failed', $capture );
+		remove_action( 'wp_mail_failed', $capture, 5 );
 
 		$args['test-email']      = $sent ? 'sent' : 'failed';
 		$args['test-email-to']   = rawurlencode( $to );

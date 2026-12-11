@@ -3,7 +3,7 @@
  * Plugin Name:       AJ Core
  * Plugin URI:        https://github.com/ssnanda/ajcore
  * Description:       A modular WordPress business toolkit for forms, payments, portals, auth, CRM, and automations.
- * Version: 0.11.101
+ * Version: 0.11.102
  * Author:            IT Spector LLC
  * Author URI:        https://itspector.com
  * Update URI:        false
@@ -18,7 +18,7 @@ if ( ! defined( 'WPINC' ) ) {
 }
 
 if ( ! defined( 'AJCORE_VERSION' ) ) {
-	define( 'AJCORE_VERSION', '0.11.101' );
+	define( 'AJCORE_VERSION', '0.11.102' );
 }
 
 if ( ! defined( 'AJCORE_PLUGIN_DIR' ) ) {
@@ -2420,6 +2420,27 @@ if ( ! function_exists( 'ajcore_log_outgoing_mail' ) ) {
 	);
 }
 
+if ( ! function_exists( 'ajcore_mail_error_detail' ) ) {
+	/**
+	 * A failed send's reason with the profile it used and the server's own reply. wp_mail_failed only carries PHPMailer's
+	 * generic text ("SMTP Error: Data not accepted."); the reply ("553 Sender is not allowed…") is in ErrorInfo.
+	 * Call it from a wp_mail_failed handler that runs before priority 10, where the profile mark is cleared.
+	 */
+	function ajcore_mail_error_detail( $error ) {
+		global $phpmailer;
+		$message = is_wp_error( $error ) ? (string) $error->get_error_message() : '';
+		$info    = is_object( $phpmailer ) && isset( $phpmailer->ErrorInfo ) ? trim( (string) $phpmailer->ErrorInfo ) : '';
+		if ( '' !== $message && 0 === strpos( $info, $message ) && strlen( $info ) > strlen( $message ) ) {
+			$message .= ' ' . trim( substr( $info, strlen( $message ) ) );
+		}
+		$settings = get_option( 'ajforms_settings', array() );
+		$settings = is_array( $settings ) ? $settings : array();
+		$profile  = ajcore_current_mail_profile_key( $settings );
+		$profile  = ajcore_mail_profile_is_set( $settings, $profile ) ? $profile : 'smtp';
+		return sanitize_text_field( ajcore_mail_profile_label( $profile, $settings ) . ': ' . $message );
+	}
+}
+
 if ( ! function_exists( 'ajcore_log_outgoing_mail_failed' ) ) {
 	function ajcore_log_outgoing_mail_failed( $error ) {
 		if ( ! is_wp_error( $error ) || ! ajcore_email_log_table_exists() ) {
@@ -2430,6 +2451,8 @@ if ( ! function_exists( 'ajcore_log_outgoing_mail_failed' ) ) {
 		$data = is_array( $data ) ? $data : array();
 		$to   = isset( $data['to'] ) ? $data['to'] : '';
 		$to   = is_array( $to ) ? implode( ', ', array_map( 'sanitize_text_field', $to ) ) : sanitize_text_field( (string) $to );
+
+		$reason = ajcore_mail_error_detail( $error ); // before the profile mark is cleared below
 
 		// One row per message: flip the row ajcore_log_outgoing_mail() just wrote for this send.
 		$pending_id = isset( $GLOBALS['ajcore_email_log_pending_id'] ) ? (int) $GLOBALS['ajcore_email_log_pending_id'] : 0;
@@ -2442,7 +2465,7 @@ if ( ! function_exists( 'ajcore_log_outgoing_mail_failed' ) ) {
 				$wpdb->prefix . 'aj_portal_email_log',
 				array(
 					'status'        => 'failed',
-					'error_message' => sanitize_text_field( $error->get_error_message() ),
+					'error_message' => $reason,
 				),
 				array( 'id' => $pending_id ),
 				array( '%s', '%s' ),
@@ -2462,7 +2485,7 @@ if ( ! function_exists( 'ajcore_log_outgoing_mail_failed' ) ) {
 				'headers'       => '',
 				'message'       => '',
 				'status'        => 'failed',
-				'error_message' => sanitize_text_field( $error->get_error_message() ),
+				'error_message' => $reason,
 				'created_at'    => current_time( 'mysql' ),
 			),
 			array( '%s', '%s', '%s', '%s', '%s', '%s', '%s' )
