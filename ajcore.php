@@ -3,7 +3,7 @@
  * Plugin Name:       AJ Core
  * Plugin URI:        https://github.com/ssnanda/ajcore
  * Description:       A modular WordPress business toolkit for forms, payments, portals, auth, CRM, and automations.
- * Version: 0.11.102
+ * Version: 0.11.103
  * Author:            IT Spector LLC
  * Author URI:        https://itspector.com
  * Update URI:        false
@@ -18,7 +18,7 @@ if ( ! defined( 'WPINC' ) ) {
 }
 
 if ( ! defined( 'AJCORE_VERSION' ) ) {
-	define( 'AJCORE_VERSION', '0.11.102' );
+	define( 'AJCORE_VERSION', '0.11.103' );
 }
 
 if ( ! defined( 'AJCORE_PLUGIN_DIR' ) ) {
@@ -47,6 +47,8 @@ AJCore_Cron_Monitor::init(); // records each WP-Cron run for Settings → Schedu
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-leftover-data.php';
 AJCore_Leftover_Data::init(); // Settings → System → Leftover Plugin Data
 require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-marketing.php';
+require_once AJCORE_PLUGIN_DIR . 'includes/class-ajcore-page-relay.php';
+AJCore_Page_Relay::init();
 require_once AJCORE_PLUGIN_DIR . 'includes/product-catalog.php';
 require_once AJCORE_PLUGIN_DIR . 'includes/agreement-acceptance.php';
 
