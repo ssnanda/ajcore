@@ -217,6 +217,7 @@ function ajcore_product_feed_maybe_serve() {
 	}
 	foreach ( array( 'csv', 'jsonl' ) as $format ) {
 		if ( $path !== $settings[ $format . '_slug' ] ) { continue; }
+		status_header( 200 );
 		nocache_headers();
 		header( 'Content-Type: ' . ( 'csv' === $format ? 'text/csv' : 'application/x-ndjson' ) . '; charset=utf-8' );
 		header( 'Content-Disposition: ' . ( isset( $_GET['download'] ) ? 'attachment' : 'inline' ) . '; filename="products.' . $format . '"' );
