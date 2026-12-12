@@ -11785,6 +11785,7 @@ class AJForms_Admin {
 				'product_rich_description' => $product_rich_description,
 				'product_summary' => $product_summary,
 				'product_images' => array_values( array_filter( array_map( 'esc_url_raw', isset( $product['images'] ) ? (array) $product['images'] : array() ) ) ),
+				'product_url' => ! empty( $product['url'] ) ? esc_url_raw( (string) $product['url'] ) : '',
 				'product_features' => array_values( array_filter( array_map( static function ( $feature ) { return is_array( $feature ) && isset( $feature['name'] ) ? sanitize_text_field( (string) $feature['name'] ) : ''; }, isset( $product['marketing_features'] ) ? (array) $product['marketing_features'] : array() ) ) ),
 				'product_metadata' => $product_metadata,
 				'price_metadata' => $price_metadata,
@@ -14018,6 +14019,9 @@ class AJForms_Admin {
 				isset( $_POST['portal_shop_present'] ) && is_array( $_POST['portal_shop_present'] ) ? array_keys( wp_unslash( $_POST['portal_shop_present'] ) ) : array(),
 				isset( $_POST['portal_shop'] ) && is_array( $_POST['portal_shop'] ) ? array_keys( wp_unslash( $_POST['portal_shop'] ) ) : array()
 			);
+			if ( function_exists( 'ajcore_product_feed_save_selection_from_post' ) ) {
+				ajcore_product_feed_save_selection_from_post();
+			}
 			if ( '' !== $shop_error ) {
 				$stripe_errors[] = $shop_error;
 			}
@@ -27407,6 +27411,8 @@ class AJForms_Admin {
 		$shop_selection = $shop_display['selected_prices'];
 		$shop_all       = empty( $shop_selection );
 		$shop_order     = $shop_display['order'];
+		$feed_settings  = function_exists( 'ajcore_product_feeds_get' ) ? ajcore_product_feeds_get()['providers']['openai'] : array( 'selected_prices' => array() );
+		$feed_selection = (array) $feed_settings['selected_prices'];
 
 		global $wpdb;
 		$pdb = $this->get_pdb();
@@ -27569,7 +27575,7 @@ class AJForms_Admin {
 			<div class="ajforms-settings-inline-actions">
 				<?php
 				// Tile counts are per product (a product = all its prices). Filters run client-side.
-				$tile_counts = array( 'all' => 0, 'shop' => 0, 'not_shop' => 0, 'portal' => 0, 'not_portal' => 0, 'no_duplicates' => 0, 'allow_duplicate' => 0, 'custom_request' => 0, 'upgrade' => 0, 'addon' => 0, 'archived' => 0 );
+				$tile_counts = array( 'all' => 0, 'shop' => 0, 'not_shop' => 0, 'feed' => 0, 'portal' => 0, 'not_portal' => 0, 'no_duplicates' => 0, 'allow_duplicate' => 0, 'custom_request' => 0, 'upgrade' => 0, 'addon' => 0, 'archived' => 0 );
 				foreach ( $product_groups as $tile_group ) {
 					$tile_active = ! empty( array_filter( wp_list_pluck( $tile_group['rows'], 'active' ) ) );
 					if ( ! $tile_active ) {
@@ -27579,13 +27585,16 @@ class AJForms_Admin {
 					$tile_visible = false;
 					$tile_addon   = false;
 					$tile_shop    = false;
+					$tile_feed    = false;
 					foreach ( $tile_group['rows'] as $tile_row ) {
 						$tile_shop    = $tile_shop || ( ! empty( $tile_row->active ) && ( $shop_all || in_array( (string) $tile_row->stripe_price_id, $shop_selection, true ) ) );
+						$tile_feed    = $tile_feed || ( ! empty( $tile_row->active ) && in_array( (string) $tile_row->stripe_price_id, $feed_selection, true ) );
 						$tile_visible = $tile_visible || ( ! empty( $tile_row->active ) && 'hidden' !== (string) $tile_row->visibility );
 						$tile_addon   = $tile_addon || ! empty( $dependency_settings[ $tile_row->stripe_price_id ]['requires_price_id'] );
 					}
 					$tile_counts[ $tile_visible ? 'portal' : 'not_portal' ]++;
 					$tile_counts[ $tile_shop ? 'shop' : 'not_shop' ]++;
+					$tile_counts['feed'] += $tile_feed ? 1 : 0;
 					$tile_behavior = ! empty( $tile_group['product']->duplicate_behavior ) && isset( $tile_counts[ $tile_group['product']->duplicate_behavior ] ) ? $tile_group['product']->duplicate_behavior : 'no_duplicates';
 					$tile_counts[ $tile_behavior ]++;
 					$tile_counts['addon'] += $tile_addon ? 1 : 0;
@@ -27593,6 +27602,7 @@ class AJForms_Admin {
 				$tiles = array(
 					'all'             => array( __( 'Active', 'ajforms' ), '#2563eb' ),
 					'shop'            => array( __( 'In shop', 'ajforms' ), '#db2777' ),
+					'feed'            => array( __( 'In feed', 'ajforms' ), '#dc2626' ),
 					'not_shop'        => array( __( 'Not in shop', 'ajforms' ), '#94a3b8' ),
 					'portal'          => array( __( 'In portal', 'ajforms' ), '#16a34a' ),
 					'not_portal'      => array( __( 'Not in portal', 'ajforms' ), '#64748b' ),
@@ -27607,7 +27617,7 @@ class AJForms_Admin {
 				<div class="ajcp-tiles" id="ajcp-tiles" role="toolbar" aria-label="<?php esc_attr_e( 'Filter products', 'ajforms' ); ?>" data-default="<?php echo esc_attr( $default_tile ); ?>">
 					<?php foreach ( $tiles as $tile_key => $tile ) : ?>
 						<?php if ( 'all' !== $tile_key && 0 === $tile_counts[ $tile_key ] ) { continue; } ?>
-						<?php if ( ! $portal_on && ! in_array( $tile_key, array( 'all', 'shop', 'not_shop', 'addon' ), true ) ) { continue; } ?>
+						<?php if ( ! $portal_on && ! in_array( $tile_key, array( 'all', 'shop', 'not_shop', 'feed', 'addon' ), true ) ) { continue; } ?>
 						<button type="button" class="ajcp-tile<?php echo $default_tile === $tile_key ? ' is-active' : ''; ?>" data-filter="<?php echo esc_attr( $tile_key ); ?>" style="--c:<?php echo esc_attr( $tile[1] ); ?>" aria-pressed="<?php echo $default_tile === $tile_key ? 'true' : 'false'; ?>"><b><?php echo (int) $tile_counts[ $tile_key ]; ?></b><span><?php echo esc_html( $tile[0] ); ?></span></button>
 					<?php endforeach; ?>
 					<a class="button button-primary ajcp-new" href="<?php echo esc_url( $this->product_editor_url( 'new' ) ); ?>" title="<?php esc_attr_e( 'New product', 'ajforms' ); ?>"><?php esc_html_e( 'New', 'ajforms' ); ?></a>
@@ -27622,6 +27632,7 @@ class AJForms_Admin {
 			$this->render_pkg_styles();
 			$this->render_pkg_panel();
 			?>
+			<?php if ( function_exists( 'ajcore_product_feed_render_settings' ) ) { ajcore_product_feed_render_settings(); } ?>
 			<form method="post" id="ajcp-catalog-form">
 				<?php wp_nonce_field( 'ajcore_save_portal_products', 'ajcore_portal_products_nonce' ); ?>
 				<table class="widefat striped ajcp-catalog-table">
@@ -27685,12 +27696,14 @@ class AJForms_Admin {
 								$has_override = '' !== trim( (string) $product->custom_label ) || '' !== trim( (string) $product->description_override );
 								$row_addon    = false;
 								$row_shop     = false;
+								$row_feed     = false;
 								foreach ( $rows as $addon_row ) {
 									$row_addon = $row_addon || ! empty( $dependency_settings[ $addon_row->stripe_price_id ]['requires_price_id'] );
 									$row_shop  = $row_shop || ( ! empty( $addon_row->active ) && ( $shop_all || in_array( (string) $addon_row->stripe_price_id, $shop_selection, true ) ) );
+									$row_feed  = $row_feed || ( ! empty( $addon_row->active ) && in_array( (string) $addon_row->stripe_price_id, $feed_selection, true ) );
 								}
 								?>
-								<tr class="ajcp-row<?php echo $group_active ? '' : ' is-archived'; ?><?php echo isset( $pair_parent_groups[ $group_key ] ) ? ' is-pair-parent' : ''; ?><?php echo isset( $pair_child_groups[ $group_key ] ) ? ' is-pair-child' : ''; ?>" data-archived="<?php echo $group_active ? '0' : '1'; ?>" data-portal="<?php echo $group_visible ? '1' : '0'; ?>" data-owned="<?php echo esc_attr( $behavior ); ?>" data-addon="<?php echo $row_addon ? '1' : '0'; ?>" data-shop="<?php echo $row_shop ? '1' : '0'; ?>"<?php echo $group_active ? '' : ' hidden'; ?>>
+								<tr class="ajcp-row<?php echo $group_active ? '' : ' is-archived'; ?><?php echo isset( $pair_parent_groups[ $group_key ] ) ? ' is-pair-parent' : ''; ?><?php echo isset( $pair_child_groups[ $group_key ] ) ? ' is-pair-child' : ''; ?>" data-archived="<?php echo $group_active ? '0' : '1'; ?>" data-portal="<?php echo $group_visible ? '1' : '0'; ?>" data-owned="<?php echo esc_attr( $behavior ); ?>" data-addon="<?php echo $row_addon ? '1' : '0'; ?>" data-shop="<?php echo $row_shop ? '1' : '0'; ?>" data-feed="<?php echo $row_feed ? '1' : '0'; ?>"<?php echo $group_active ? '' : ' hidden'; ?>>
 									<td class="ajcp-actions-cell">
 											<div class="ajcp-row-actions">
 												<button type="button" class="button button-primary ajcp-row-save" hidden><?php esc_html_e( 'Save', 'ajforms' ); ?></button>
@@ -27749,6 +27762,8 @@ class AJForms_Admin {
 													<?php if ( ! empty( $price_row->active ) ) : ?>
 														<input type="hidden" name="portal_shop_present[<?php echo $pid; ?>]" value="1">
 														<label class="ajcp-shop" title="<?php esc_attr_e( 'Listed in the public shop (AJ Core > Shop)', 'ajforms' ); ?>"><input type="checkbox" name="portal_shop[<?php echo $pid; ?>]" value="1" <?php checked( $shop_all || in_array( (string) $price_row->stripe_price_id, $shop_selection, true ) ); ?>> <?php esc_html_e( 'In shop', 'ajforms' ); ?></label>
+												<input type="hidden" name="portal_feed_present[<?php echo $pid; ?>]" value="1">
+												<label class="ajcp-shop" title="<?php esc_attr_e( 'Included in the OpenAI product feed', 'ajforms' ); ?>"><input type="checkbox" name="portal_feed[<?php echo $pid; ?>]" value="1" <?php checked( in_array( (string) $price_row->stripe_price_id, $feed_selection, true ) ); ?>> <?php esc_html_e( 'In feed', 'ajforms' ); ?></label>
 													<?php endif; ?>
 												</div>
 												<div class="ajcp-dep<?php echo '' !== $selected_required_price ? ' has-dep' : ''; ?>">
@@ -27977,6 +27992,7 @@ class AJForms_Admin {
 						case 'addon': return row.dataset.addon === '1';
 						case 'shop': return row.dataset.shop === '1';
 						case 'not_shop': return row.dataset.shop !== '1';
+						case 'feed': return row.dataset.feed === '1';
 						case 'all': return true;
 						default: return row.dataset.owned === filter;
 					}
@@ -30687,7 +30703,16 @@ class AJForms_Admin {
 					<strong><?php esc_html_e( 'Page shortcodes:', 'ajforms' ); ?></strong>
 					<code>[ajcore_products]</code>
 					<code>[ajcore_products mode="cart"]</code>
+					<code>[ajcore_product_feed]</code>
 				</p>
+				<?php if ( function_exists( 'ajcore_product_feed_url' ) ) : ?>
+					<p><strong><?php esc_html_e( 'Product Feed URLs:', 'ajforms' ); ?></strong></p>
+					<?php foreach ( array( 'csv' => 'CSV', 'jsonl' => 'JSONL' ) as $feed_format => $feed_label ) : ?>
+						<?php $feed_url = ajcore_product_feed_url( 'openai', $feed_format ); ?>
+						<p class="ajcore-feed-reference"><code><?php echo esc_html( $feed_url ); ?></code> <button type="button" class="button button-small ajcore-copy-feed-reference" data-copy="<?php echo esc_attr( $feed_url ); ?>"><?php esc_html_e( 'Copy', 'ajforms' ); ?></button> <a class="button button-small" target="_blank" rel="noopener" href="<?php echo esc_url( $feed_url ); ?>"><?php esc_html_e( 'Open', 'ajforms' ); ?></a></p>
+					<?php endforeach; ?>
+					<script>document.addEventListener('click',function(e){var b=e.target.closest('.ajcore-copy-feed-reference');if(b){navigator.clipboard.writeText(b.dataset.copy||'');}});</script>
+				<?php endif; ?>
 
 				<?php if ( empty( $prices ) ) : ?>
 					<div class="ajcore-products-empty"><?php esc_html_e( 'No synced Stripe prices yet.', 'ajforms' ); ?></div>
