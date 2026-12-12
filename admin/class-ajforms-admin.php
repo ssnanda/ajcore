@@ -12,6 +12,7 @@ class AJForms_Admin {
 
 	private $portal_db_error = '';
 	private $portal_sync_current_log_id = 0;
+	private $portal_sync_job_started_at = 0;
 	private $portal_sync_current_run_key = '';
 	private $portal_sync_current_job = '';
 	private $portal_sync_stats = array();
@@ -2635,6 +2636,33 @@ class AJForms_Admin {
 		return $session;
 	}
 
+	/**
+	 * Copies line items from the synced copy of a checkout session, so a sync does not ask Stripe
+	 * for them again on every run. An open session can still change, so it is always fetched.
+	 */
+	private function reuse_stored_checkout_line_items( $session ) {
+		if ( empty( $session['id'] ) || ! empty( $session['line_items']['data'] )
+			|| ! in_array( $session['status'] ?? '', array( 'complete', 'expired' ), true ) ) {
+			return $session;
+		}
+
+		$pdb    = $this->get_pdb();
+		$stored = $this->decode_portal_json(
+			$pdb->get_var(
+				$pdb->prepare(
+					"SELECT raw_data FROM {$this->get_portal_stripe_transactions_table()} WHERE stripe_object_id = %s LIMIT 1",
+					sanitize_text_field( (string) $session['id'] )
+				)
+			)
+		);
+		// 'open' copies may predate a quantity change made during checkout.
+		if ( ! empty( $stored['line_items']['data'] ) && ( $stored['status'] ?? '' ) === $session['status'] ) {
+			$session['line_items'] = $stored['line_items'];
+		}
+
+		return $session;
+	}
+
 	private function upsert_portal_checkout_session_transaction_cache( $session, $customer_id ) {
 		if ( empty( $session['id'] ) || '' === $customer_id ) {
 			return 0;
@@ -3259,7 +3287,12 @@ class AJForms_Admin {
 			$invoice_args['customer'] = sanitize_text_field( $stripe_customer_id );
 		}
 
-		$invoices = $this->stripe_api_get_all( 'invoices', $secret_key, $invoice_args );
+		// Expand payments on the list itself: fetching them one invoice at a time made this job long
+		// enough for the host to kill it. Retry plain in case the account's API version rejects it.
+		$invoices = $this->stripe_api_get_all( 'invoices', $secret_key, array_merge( $invoice_args, array( 'expand[]' => 'data.payments' ) ) );
+		if ( is_wp_error( $invoices ) ) {
+			$invoices = $this->stripe_api_get_all( 'invoices', $secret_key, $invoice_args );
+		}
 		if ( is_wp_error( $invoices ) ) {
 			return $invoices;
 		}
@@ -3274,10 +3307,11 @@ class AJForms_Admin {
 			$line_summary = $this->get_invoice_line_summary( $invoice );
 			// Basil dropped charge.invoice and the flat invoice.payment_intent / invoice.charge
 			// fields, so a paid invoice can only be joined to its payment through invoice.payments.
-			// The list call does not expand that sub-list, so pull it per invoice when a paid
-			// invoice arrives without a resolvable payment reference.
+			// Pull it per invoice only when the list call came back without that sub-list; when it
+			// is present but empty (e.g. paid out of band) there is no reference to find.
 			$invoice_payment_refs = $this->get_invoice_payment_reference_ids( $invoice );
 			if ( '' === $invoice_payment_refs['payment_intent_id'] && '' === $invoice_payment_refs['charge_id']
+				&& ! isset( $invoice['payments']['data'] )
 				&& 'paid' === sanitize_key( (string) ( $invoice['status'] ?? '' ) ) ) {
 				$expanded_invoice = $this->stripe_api_get( 'invoices/' . rawurlencode( (string) $invoice['id'] ), $secret_key, array( 'expand[]' => 'payments' ) );
 				if ( ! is_wp_error( $expanded_invoice ) && is_array( $expanded_invoice ) && ! empty( $expanded_invoice['id'] ) ) {
@@ -3423,12 +3457,12 @@ class AJForms_Admin {
 			return $sessions;
 		}
 
+		$cleaned_customers = array(); // the unpaid-checkout cleanup is needed once per customer per run
 		foreach ( $sessions as $session ) {
 			if ( empty( $session['id'] ) ) {
 				continue;
 			}
 
-			$session = $this->enrich_checkout_session_with_line_items( $session, $secret_key );
 			$customer_id = $this->get_payment_customer_id( $session );
 			if ( ! $this->is_real_stripe_customer_id( $customer_id ) ) {
 				// Stripe leaves session.customer empty on payment-mode guest checkouts even when the payer
@@ -3462,7 +3496,10 @@ class AJForms_Admin {
 			$is_ignored_unpaid_checkout = '' !== $session_source && in_array( $session_source, $this->get_ignored_unpaid_checkout_sources(), true ) && 'paid' !== $status;
 
 			if ( $is_ignored_unpaid_checkout ) {
-				$this->cleanup_unpaid_portal_checkout_sessions( $customer_id );
+				if ( ! isset( $cleaned_customers[ $customer_id ] ) ) {
+					$this->cleanup_unpaid_portal_checkout_sessions( $customer_id );
+					$cleaned_customers[ $customer_id ] = true;
+				}
 				continue;
 			}
 
@@ -3478,9 +3515,15 @@ class AJForms_Admin {
 					$count += $this->reconcile_portal_balance_payment_session( $session, $customer_id, $payment_intent_id );
 				}
 
-				$this->cleanup_unpaid_portal_checkout_sessions( $customer_id );
+				if ( ! isset( $cleaned_customers[ $customer_id ] ) ) {
+					$this->cleanup_unpaid_portal_checkout_sessions( $customer_id );
+					$cleaned_customers[ $customer_id ] = true;
+				}
 				continue;
 			}
+
+			// Only sessions that get stored need line items, and only the first time.
+			$session = $this->enrich_checkout_session_with_line_items( $this->reuse_stored_checkout_line_items( $session ), $secret_key );
 
 			if ( '' !== $payment_intent_id ) {
 				$existing_payment = $wpdb->get_var(
@@ -5168,6 +5211,7 @@ class AJForms_Admin {
 			$log_id = $this->write_portal_sync_log( $run_key, $source, $job, 'started', 0, sprintf( __( '%s sync started.', 'ajforms' ), $label ) );
 			$this->reset_portal_sync_stats();
 			$this->portal_sync_current_log_id  = $log_id;
+			$this->portal_sync_job_started_at  = time();
 			$this->portal_sync_current_run_key = $run_key;
 			$this->portal_sync_current_job     = $job;
 			$result = null;
@@ -5231,7 +5275,8 @@ class AJForms_Admin {
 		$error  = error_get_last();
 		$reason = ( $error && in_array( $error['type'], array( E_ERROR, E_CORE_ERROR, E_COMPILE_ERROR, E_USER_ERROR ), true ) )
 			? $error['message']
-			: __( 'the PHP process ended before the job finished', 'ajforms' );
+			/* translators: %d: seconds */
+			: sprintf( __( 'the server ended the PHP process after %d seconds', 'ajforms' ), $this->portal_sync_job_started_at ? time() - $this->portal_sync_job_started_at : 0 );
 		$this->get_pdb()->update(
 			$this->get_portal_sync_logs_table(),
 			array(
