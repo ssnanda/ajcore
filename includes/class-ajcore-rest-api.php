@@ -790,7 +790,7 @@ class AJCore_REST_API {
 			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/summary', 'auth' => 'Admin', 'purpose' => 'Counts for customers, products, subscriptions, ledger, tasks, service requests and sync logs.', 'app' => 'OPS dashboard' ),
 			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/customers', 'auth' => 'Admin', 'purpose' => 'Customer list with portal status and Stripe customer references.', 'app' => 'OPS customers' ),
 			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/customers/{stripe_customer_id}', 'auth' => 'Admin', 'purpose' => 'Single customer profile with subscriptions, ledger, service requests and tasks.', 'app' => 'OPS customer view' ),
-			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/customers/{stripe_customer_id}/email-preview', 'auth' => 'Admin', 'purpose' => 'Renders From/To/Subject and the full HTML body of a customer email (template=welcome|ra_authorization|vo_onboarding) without sending it, for the confirm-before-send preview.', 'app' => 'OPS customer view' ),
+			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/customers/{stripe_customer_id}/email-preview', 'auth' => 'Admin', 'purpose' => 'Renders From/To/Subject and the full HTML body of a customer email (template=welcome|ra_authorization|vo_onboarding|ra_onboarding|llc_onboarding) without sending it, for the confirm-before-send preview.', 'app' => 'OPS customer view' ),
 			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/customers/{stripe_customer_id}/attribution', 'auth' => 'Admin', 'purpose' => 'How this customer found us: referrer, landing page, UTM/click IDs, device and chat visitor id captured on each Checkout Session they started (completed or abandoned).', 'app' => 'OPS customer view' ),
 			array( 'surface' => 'OPS', 'method' => 'POST', 'path' => '/ops/customers/{stripe_customer_id}/subscriptions', 'auth' => 'Admin', 'purpose' => 'Create a Stripe subscription for a customer from a synced recurring price.', 'app' => 'OPS customer view' ),
 			array( 'surface' => 'OPS', 'method' => 'GET', 'path' => '/ops/products', 'auth' => 'Admin', 'purpose' => 'Synced Stripe/product catalog rows for product management.', 'app' => 'OPS catalog' ),
@@ -1487,6 +1487,19 @@ class AJCore_REST_API {
 				}
 				if ( empty( $meta['individual_name'] ) && ! empty( $raw_parsed['individual_name'] ) ) {
 					$meta['individual_name'] = $raw_parsed['individual_name'];
+				}
+				// Stripe's `shipping` (name, phone, address) is the customer's mailing address;
+				// `address` is billing. Only kept in raw_data, so expose it here.
+				if ( is_array( $raw_parsed['shipping'] ?? null ) ) {
+					$ship      = $raw_parsed['shipping'];
+					$ship_addr = is_array( $ship['address'] ?? null ) ? array_filter( array_map( 'strval', $ship['address'] ) ) : array();
+					if ( ! empty( $ship_addr ) ) {
+						$decoded['shipping'] = array(
+							'name'    => (string) ( $ship['name'] ?? '' ),
+							'phone'   => $this->format_us_phone_for_display( (string) ( $ship['phone'] ?? '' ) ),
+							'address' => $ship_addr,
+						);
+					}
 				}
 				// Backfill decoded metadata so legacy clients reading c.metadata?.business_name still work.
 				if ( ! empty( $meta ) ) {
@@ -7480,6 +7493,13 @@ class AJCore_REST_API {
 		$addr_postal        = sanitize_text_field( (string) ( $request->get_param( 'addr_postal' ) ?? '' ) );
 		$addr_country       = sanitize_text_field( (string) ( $request->get_param( 'addr_country' ) ?? '' ) );
 		$site_domain        = sanitize_text_field( (string) ( $request->get_param( 'site_domain' ) ?? '' ) );
+		// Mailing address = Stripe `shipping`. Only touched when the client sends ship_set, so
+		// older callers that don't know about it never clear it; ship_set with no line 1 clears it.
+		$ship_set = ! empty( $request->get_param( 'ship_set' ) );
+		$ship     = array();
+		foreach ( array( 'name', 'phone', 'line1', 'line2', 'city', 'state', 'postal', 'country' ) as $ship_key ) {
+			$ship[ $ship_key ] = sanitize_text_field( (string) ( $request->get_param( 'ship_' . $ship_key ) ?? '' ) );
+		}
 
 		if ( empty( $name ) || empty( $email ) || empty( $phone ) ) {
 			return new WP_Error( 'ajcore_missing_fields', 'Name, email, and phone are required.', array( 'status' => 400 ) );
@@ -7559,6 +7579,23 @@ class AJCore_REST_API {
 			$stripe_body['address[state]']       = $addr_state;
 			$stripe_body['address[postal_code]'] = $addr_postal;
 			$stripe_body['address[country]']     = $addr_country;
+		}
+		if ( $ship_set ) {
+			if ( '' !== $ship['line1'] ) {
+				// Stripe requires shipping[name]; default to the customer's name.
+				$stripe_body['shipping[name]']                 = '' !== $ship['name'] ? $ship['name'] : $name;
+				if ( '' !== $ship['phone'] ) {
+					$stripe_body['shipping[phone]'] = $this->normalize_us_phone_for_storage( $ship['phone'] );
+				}
+				$stripe_body['shipping[address][line1]']       = $ship['line1'];
+				$stripe_body['shipping[address][line2]']       = $ship['line2'];
+				$stripe_body['shipping[address][city]']        = $ship['city'];
+				$stripe_body['shipping[address][state]']       = $ship['state'];
+				$stripe_body['shipping[address][postal_code]'] = $ship['postal'];
+				$stripe_body['shipping[address][country]']     = $ship['country'];
+			} else {
+				$stripe_body['shipping'] = ''; // Unsets it in Stripe.
+			}
 		}
 
 		$response = wp_remote_post(
@@ -7665,6 +7702,7 @@ class AJCore_REST_API {
 			'phone'              => $this->format_us_phone_for_display( $decoded['phone'] ?? $phone ),
 			'description'        => $decoded['description'] ?? $description,
 			'address'            => ! empty( $decoded['address'] ) ? $decoded['address'] : null,
+			'shipping'           => ! empty( $decoded['shipping'] ) ? $decoded['shipping'] : null,
 			'metadata'           => ! empty( $decoded['metadata'] ) ? $decoded['metadata'] : null,
 			'portal_status'      => 'active',
 			'synced_at'          => current_time( 'mysql' ),
@@ -7777,7 +7815,7 @@ class AJCore_REST_API {
 	public function ops_customer_action( WP_REST_Request $request ) {
 		$stripe_customer_id = sanitize_text_field( (string) $request->get_param( 'stripe_customer_id' ) );
 		$action             = sanitize_key( (string) $request->get_param( 'action' ) );
-		$allowed            = array( 'enable', 'disable', 'archive', 'restore', 'enable_repair', 'reset_password', 'send_welcome', 'send_ra_authorization', 'send_vo_onboarding', 'regenerate_customer_number', 'delete_archived', 'sync_portal_email' );
+		$allowed            = array( 'enable', 'disable', 'archive', 'restore', 'enable_repair', 'reset_password', 'send_welcome', 'send_ra_authorization', 'send_vo_onboarding', 'send_ra_onboarding', 'send_llc_onboarding', 'regenerate_customer_number', 'delete_archived', 'sync_portal_email' );
 
 		if ( ! in_array( $action, $allowed, true ) ) {
 			return new WP_Error( 'invalid_action', 'Invalid action.', array( 'status' => 400 ) );
@@ -7921,6 +7959,17 @@ class AJCore_REST_API {
 				);
 				break;
 
+			case 'send_ra_onboarding':
+			case 'send_llc_onboarding':
+				// Registered Agent / LLC Setup question links: customer record's own email, no portal login needed.
+				$result = apply_filters(
+					'ajcore_customer_onboarding_send',
+					new WP_Error( 'ajcore_ra_required', 'Onboarding links require the AJCore-RA plugin.', array( 'status' => 404 ) ),
+					$stripe_customer_id,
+					'send_ra_onboarding' === $action ? 'ra' : 'llc'
+				);
+				break;
+
 			case 'delete_archived':
 				if ( 'archived' !== $portal_status ) {
 					return new WP_Error( 'not_archived', 'Customer must be archived before deletion.', array( 'status' => 400 ) );
@@ -7970,6 +8019,13 @@ class AJCore_REST_API {
 				'ajcore_vo_onboarding_build',
 				new WP_Error( 'ajcore_ra_required', 'Virtual office onboarding requires the AJCore-RA plugin.', array( 'status' => 404 ) ),
 				$stripe_customer_id
+			);
+		} elseif ( 'ra_onboarding' === $template || 'llc_onboarding' === $template ) {
+			$built = apply_filters(
+				'ajcore_customer_onboarding_build',
+				new WP_Error( 'ajcore_ra_required', 'Onboarding links require the AJCore-RA plugin.', array( 'status' => 404 ) ),
+				$stripe_customer_id,
+				'ra_onboarding' === $template ? 'ra' : 'llc'
 			);
 		} elseif ( 'welcome' === $template ) {
 			global $wpdb;

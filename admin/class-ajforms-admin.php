@@ -5385,7 +5385,58 @@ class AJForms_Admin {
 		$available_jobs = $this->get_portal_sync_jobs();
 		$jobs = is_array( $jobs ) ? array_values( array_intersect( array_map( 'sanitize_key', $jobs ), array_keys( $available_jobs ) ) ) : array();
 
-		return $this->schedule_manual_sync_job( $jobs );
+		$run_key = $this->schedule_manual_sync_job( $jobs );
+		if ( is_string( $run_key ) && '' !== $run_key ) {
+			// Lets AJOps / AJOpsiOS pick the run up again after a reload or an app restart (status: active_run).
+			update_option( 'ajcore_sync_active_run', array( 'run_key' => $run_key, 'started' => time(), 'full' => empty( $jobs ) || count( $jobs ) >= count( $available_jobs ) ), false );
+		}
+		return $run_key;
+	}
+
+	/**
+	 * Average seconds of the last 10 full runs (every job, no failures), from Sync History. 0 when there
+	 * are none yet. Both clocks in the log are site-local, so their difference is right as is.
+	 */
+	private function get_portal_sync_average_seconds() {
+		$pdb   = $this->get_pdb();
+		$table = $this->get_portal_sync_logs_table();
+		$jobs  = count( $this->get_portal_sync_jobs() );
+		if ( $jobs < 1 ) {
+			return 0;
+		}
+		$cached = get_transient( 'ajcore_sync_avg_seconds' );
+		if ( false !== $cached ) {
+			return (int) $cached;
+		}
+		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		$rows = $pdb->get_results( $pdb->prepare( "SELECT MIN(started_at) AS s, MAX(finished_at) AS f FROM {$table} WHERE run_key <> '' AND started_at > %s GROUP BY run_key HAVING COUNT(*) >= %d AND SUM(status <> 'success') = 0 ORDER BY s DESC LIMIT 10", gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - 60 * DAY_IN_SECONDS ), $jobs ) );
+		$sum = 0;
+		$n   = 0;
+		foreach ( (array) $rows as $row ) {
+			$d = strtotime( (string) $row->f ) - strtotime( (string) $row->s );
+			if ( $row->f && $d > 0 && $d < 3 * HOUR_IN_SECONDS ) {
+				$sum += $d;
+				$n++;
+			}
+		}
+		$avg = $n ? (int) round( $sum / $n ) : 0;
+		set_transient( 'ajcore_sync_avg_seconds', $avg, 10 * MINUTE_IN_SECONDS );
+		return $avg;
+	}
+
+	/** The manual run AJOps started that has not finished, or null. Clears itself once done or stale. */
+	private function get_portal_sync_active_run() {
+		$run = get_option( 'ajcore_sync_active_run' );
+		if ( ! is_array( $run ) || empty( $run['run_key'] ) ) {
+			return null;
+		}
+		$status = $this->get_sync_run_status_for_ops( (string) $run['run_key'] );
+		if ( ! empty( $status['done'] ) || (int) $run['started'] < time() - self::PORTAL_SYNC_STALE_SECONDS - 15 * MINUTE_IN_SECONDS ) {
+			delete_option( 'ajcore_sync_active_run' );
+			delete_transient( 'ajcore_sync_avg_seconds' ); // a run just finished: include it next time
+			return null;
+		}
+		return array( 'run_key' => (string) $run['run_key'], 'started_at' => (int) $run['started'], 'full' => ! empty( $run['full'] ) );
 	}
 
 	/**
@@ -5475,6 +5526,8 @@ class AJForms_Admin {
 			'selected_jobs'   => $settings['jobs'],
 			'last_run_at'     => $last_run_ts ?: null,
 			'next_run_at'     => $next_run_ts ?: null,
+			'avg_seconds'     => $this->get_portal_sync_average_seconds(), // full run, for the countdown
+			'active_run'      => $this->get_portal_sync_active_run(),
 		);
 	}
 
