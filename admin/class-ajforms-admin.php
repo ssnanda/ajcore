@@ -5398,30 +5398,47 @@ class AJForms_Admin {
 	 * are none yet. Both clocks in the log are site-local, so their difference is right as is.
 	 */
 	private function get_portal_sync_average_seconds() {
+		return $this->get_portal_sync_timing()['avg'];
+	}
+
+	/** Seconds the newest full successful run took, 0 when there is none. */
+	private function get_portal_sync_last_seconds() {
+		return $this->get_portal_sync_timing()['last'];
+	}
+
+	/** Average and newest duration of the last 10 full successful runs, cached 10 minutes. */
+	private function get_portal_sync_timing() {
 		$pdb   = $this->get_pdb();
 		$table = $this->get_portal_sync_logs_table();
 		$jobs  = count( $this->get_portal_sync_jobs() );
 		if ( $jobs < 1 ) {
-			return 0;
+			return array( 'avg' => 0, 'last' => 0 );
 		}
 		$cached = get_transient( 'ajcore_sync_avg_seconds' );
-		if ( false !== $cached ) {
-			return (int) $cached;
+		if ( is_array( $cached ) && isset( $cached['avg'], $cached['last'] ) ) {
+			return array( 'avg' => (int) $cached['avg'], 'last' => (int) $cached['last'] );
 		}
 		// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
 		$rows = $pdb->get_results( $pdb->prepare( "SELECT MIN(started_at) AS s, MAX(finished_at) AS f FROM {$table} WHERE run_key <> '' AND started_at > %s GROUP BY run_key HAVING COUNT(*) >= %d AND SUM(status <> 'success') = 0 ORDER BY s DESC LIMIT 10", gmdate( 'Y-m-d H:i:s', current_time( 'timestamp' ) - 60 * DAY_IN_SECONDS ), $jobs ) );
-		$sum = 0;
-		$n   = 0;
+		$sum  = 0;
+		$n    = 0;
+		$last = 0;
 		foreach ( (array) $rows as $row ) {
 			$d = strtotime( (string) $row->f ) - strtotime( (string) $row->s );
 			if ( $row->f && $d > 0 && $d < 3 * HOUR_IN_SECONDS ) {
+				if ( ! $n ) {
+					$last = $d; // rows are newest first
+				}
 				$sum += $d;
 				$n++;
 			}
 		}
-		$avg = $n ? (int) round( $sum / $n ) : 0;
-		set_transient( 'ajcore_sync_avg_seconds', $avg, 10 * MINUTE_IN_SECONDS );
-		return $avg;
+		$timing = array(
+			'avg'  => $n ? (int) round( $sum / $n ) : 0,
+			'last' => (int) $last,
+		);
+		set_transient( 'ajcore_sync_avg_seconds', $timing, 10 * MINUTE_IN_SECONDS );
+		return $timing;
 	}
 
 	/** The manual run AJOps started that has not finished, or null. Clears itself once done or stale. */
@@ -5518,6 +5535,7 @@ class AJForms_Admin {
 		}
 		$next_run_ts = wp_next_scheduled( 'ajcore_portal_stripe_sync' );
 
+		$active_run = $this->get_portal_sync_active_run();
 		return array(
 			'enabled'         => $settings['enabled'],
 			'frequency'       => $settings['frequency'],
@@ -5526,8 +5544,10 @@ class AJForms_Admin {
 			'selected_jobs'   => $settings['jobs'],
 			'last_run_at'     => $last_run_ts ?: null,
 			'next_run_at'     => $next_run_ts ?: null,
+			// active_run first: when it sees the run has finished it clears the cached timing, so that run counts here.
+			'active_run'      => $active_run,
 			'avg_seconds'     => $this->get_portal_sync_average_seconds(), // full run, for the countdown
-			'active_run'      => $this->get_portal_sync_active_run(),
+			'last_seconds'    => $this->get_portal_sync_last_seconds(),
 		);
 	}
 
