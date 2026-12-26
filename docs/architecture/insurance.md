@@ -177,3 +177,18 @@ Read-only, JSON over HTTPS, `Authorization: Bearer <key>`. We poll hourly with `
   filename, created_at } ] }`
 - `GET /documents/{id}` returns the PDF bytes.
 - Optional: a POST to our webhook URL with `{ event, policy_id }` when something changes. We treat it only as a nudge to sync.
+
+Find by policy # + terms (user, 2026-12-25; built, untested):
+1. [x] Saving a policy # (board cell, terms list) calls `POST /ops/insurance/find-mail` (policy_id): stored subject/preview/body,
+   text of read files, Rentec file names, and Zoho search of the login's own mailbox (`AJCore_Zoho_Mail::search_messages`).
+   Hits get the number as a hint (`hints` on aj_ins_mail / aj_ins_files, schema 4); a hinted email proposes that policy before
+   it is read, so it shows on the row as "to read". Older mail Zoho finds is stored in the pipeline with id `own:<acct>:<folder>:<id>`.
+2. [x] "Find emails by policy #" on the boards: every policy # not searched yet (option `ajcore_insurance_no_searched`).
+3. [x] Mail from a tenant's / owner's Rentec email links to their row before it is read (owner: only with one building).
+4. [x] Same policy # on two rows is flagged on both.
+5. [x] Type (Properties) and Coverage (Renters) are edited in the cell too.
+6. [x] One row = many terms; each term is its own policy (number, company, premium, dates). Row click lists the terms
+   (Renters: running and later only) with cells to edit and + Term (starts when the latest ends). The board shows the term
+   running today; a later one shows "Next from <date>".
+Not yet: a renewal email for the same number still moves that policy's dates on (old term kept in history) instead of
+adding a new term. Trashing an `own:` email in the Mail Pipeline fails (it is not in the shared mailbox).

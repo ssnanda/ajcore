@@ -67,7 +67,7 @@ class AJCore_Insurance_Mail {
 	/** Emails (newest first) joined with what was read from them. $id = one email. */
 	private static function load( $id = 0 ) {
 		$db  = AJCore_Insurance_Store::db();
-		$sql = 'SELECT i.id, i.message_id, i.subject, i.sender, i.received_at, i.kind, i.ref_no, i.amount, i.due_date, i.property_name, i.tenant, i.facts, m.read_at, m.docs, m.ai, m.error, m.note, m.done, m.done_by
+		$sql = 'SELECT i.id, i.message_id, i.subject, i.sender, i.received_at, i.kind, i.ref_no, i.amount, i.due_date, i.property_name, i.tenant, i.facts, m.read_at, m.docs, m.ai, m.error, m.note, m.done, m.done_by, m.hints
 			FROM `' . self::items_table() . '` i LEFT JOIN `' . AJCore_Insurance_Store::t( 'mail' ) . "` m ON m.item_id = i.id
 			WHERE i.pipeline = %s AND i.label = ''";
 		$sql = $db->prepare( $sql, self::PIPELINE ); // phpcs:ignore WordPress.DB.PreparedSQL
@@ -134,6 +134,7 @@ class AJCore_Insurance_Mail {
 				'note'          => $m['note'] ?? '',
 				'done'          => $m['done'] ?? '',
 				'done_by'       => $m['done_by'] ?? '',
+				'hints'         => $m['hints'] ?? null,
 			);
 		}
 		usort( $out, static function ( $a, $b ) {
@@ -282,6 +283,23 @@ class AJCore_Insurance_Mail {
 		} ) );
 	}
 
+	/** Policy numbers staff typed on a policy that find_no() found in this email's text or files. */
+	private static function hints( array $item ) {
+		return array_values( array_filter( array_map( 'strval', AJCore_Insurance_Store::unjson( $item['hints'] ?? null ) ) ) );
+	}
+
+	/** $nos plus the item's hints, one per number (no_key). */
+	private static function with_hints( array $nos, array $item ) {
+		$out = array();
+		foreach ( array_merge( $nos, self::hints( $item ) ) as $no ) {
+			$k = self::no_key( $no );
+			if ( '' !== $k && ! isset( $out[ $k ] ) ) {
+				$out[ $k ] = $no;
+			}
+		}
+		return array_values( $out );
+	}
+
 	/** A bill, payment or notice that names a policy without its term: it belongs in the policy's history, it is not a policy paper. */
 	private static function bare( array $p ) {
 		return '' === (string) ( $p['expiry_date'] ?? '' ) && in_array( (string) ( $p['event'] ?? '' ), array( 'bill', 'payment', 'past_due', 'cancellation', 'reinstatement', 'inspection', 'audit', 'application', 'other' ), true );
@@ -319,7 +337,7 @@ class AJCore_Insurance_Mail {
 			$f    = AJCore_Insurance_Store::unjson( $item['facts'] );
 			$kind = ! empty( $f['pinned'] ) && preg_match( '/cancel/i', (string) $item['subject'] ) ? 'cancel_notice' : (string) $item['kind']; // a Rentec file staff named "... Cancelled"
 			$at   = (string) $item['received_at'];
-			$nos  = self::rule_nos( $f );
+			$nos  = self::with_hints( self::rule_nos( $f ), $item );
 			$list = array();
 			foreach ( $nos as $no ) {
 				$list[] = array( 'policy_no' => $no, 'rule' => true, 'carrier' => (string) ( $f['carrier'] ?? '' ), 'policy_type' => self::type_of( $f['policy_type'] ?? '', (string) ( $f['category'] ?? '' ) ) )
@@ -430,17 +448,20 @@ class AJCore_Insurance_Mail {
 	 * about it was read, else on the newest such email only.
 	 */
 	private static function named_only( array $item, array $f ) {
-		$known = self::known();
-		return array_values( array_filter( self::from_rules( $item, $f ), static function ( $p ) use ( $known, $item ) {
-			$w = $known[ self::no_key( $p['policy_no'] ) ] ?? null;
-			return $w && ( $w['ai'] || $w['mail'] === (string) $item['id'] );
+		$known  = self::known();
+		$hinted = array_map( array( __CLASS__, 'no_key' ), self::hints( $item ) );
+		return array_values( array_filter( self::from_rules( $item, $f ), static function ( $p ) use ( $known, $item, $hinted ) {
+			$k = self::no_key( $p['policy_no'] );
+			$w = $known[ $k ] ?? null;
+			return in_array( $k, $hinted, true ) || ( $w && ( $w['ai'] || $w['mail'] === (string) $item['id'] ) );
 		} ) );
 	}
 
 	/** What the rule parser alone gives: the policies the email names by number. */
 	private static function from_rules( array $item, array $f ) {
-		$nos = self::rule_nos( $f );
-		if ( ! $nos || ! in_array( (string) $item['kind'], self::POLICY_KINDS, true ) ) {
+		// A number staff typed on a policy and found in this email counts whatever kind the email is.
+		$nos = self::with_hints( in_array( (string) $item['kind'], self::POLICY_KINDS, true ) ? self::rule_nos( $f ) : array(), $item );
+		if ( ! $nos ) {
 			return array();
 		}
 		$term = 1 === count( $nos ) ? (array) ( $f['term'] ?? array() ) : array(); // with several, the term is the first one's
@@ -673,6 +694,8 @@ class AJCore_Insurance_Mail {
 			'ignored'       => 'ignored' === (string) $item['done'],
 			'state'         => self::state( $item, $props, $todo ),
 			'documents'     => self::documents( $item ),
+			'hints'         => self::hints( $item ),
+			'parties'       => self::sender_parties( $item ),
 			'proposals'     => array_map( static function ( $p ) {
 				unset( $p['set'] );
 				return $p;
@@ -700,6 +723,217 @@ class AJCore_Insurance_Mail {
 		return $out;
 	}
 
+	private static $by_email = null;
+
+	/** Keys of the current tenants and owners whose Rentec email sent this email ([] for a Rentec file). */
+	private static function sender_parties( array $item ) {
+		if ( isset( $item['ref'] ) ) {
+			return array();
+		}
+		if ( null === self::$by_email ) {
+			self::$by_email = array();
+			$p = AJCore_Insurance_Store::parties();
+			foreach ( array_merge( $p['tenants'], $p['owners'] ) as $who ) {
+				foreach ( preg_split( '/[\s,;]+/', strtolower( (string) ( $who['email'] ?? '' ) ) ) as $e ) {
+					if ( is_email( $e ) ) {
+						self::$by_email[ $e ][] = (string) $who['key'];
+					}
+				}
+			}
+		}
+		$from = strtolower( self::sender_email( $item ) );
+		return '' === $from ? array() : array_values( array_unique( self::$by_email[ $from ] ?? array() ) );
+	}
+
+	// ── find by policy number ───────────────────────────────────────────────────
+
+	const SEARCHED_OPTION = 'ajcore_insurance_no_searched'; // no_key => when find_no() last looked for it
+
+	/** MySQL pattern for a policy number written with or without spaces, dashes or dots ("REN 0573962" = "REN-0573962"). */
+	private static function no_pattern( $key ) {
+		$body = implode( '[^A-Za-z0-9]{0,2}', str_split( $key ) );
+		return '(^|[^A-Za-z0-9])(PGR[^A-Za-z0-9]{0,2})?' . $body . '([^A-Za-z0-9]|$)';
+	}
+
+	/** Words worth searching Zoho for: the number as typed, without separators, and its longest digit run. */
+	private static function search_terms( $no, $key ) {
+		$terms = array( $key );
+		$typed = trim( preg_replace( '/[^A-Za-z0-9]+/', ' ', (string) $no ) );
+		if ( $typed !== $key ) {
+			$terms[] = $typed;
+		}
+		if ( preg_match_all( '/\d{6,}/', (string) $no, $m ) ) {
+			usort( $m[0], static function ( $a, $b ) {
+				return strlen( $b ) - strlen( $a );
+			} );
+			$terms[] = $m[0][0];
+		}
+		return array_values( array_unique( $terms ) );
+	}
+
+	/**
+	 * Staff typed a policy number: every insurance@ email and Rentec file that names it gets it as a hint, so it shows on
+	 * the policy's row as "to read" and is proposed for that policy before it is read. Looks in the stored subject, preview
+	 * and text of each email, the text of files already read, Rentec file names, and ($zoho) Zoho's search of the mailbox,
+	 * which also brings in older mail the Mail Pipeline never listed (before its start date, or past what it scans).
+	 * Returns policy_no, found (items with the number), added (emails new to the pipeline), errors.
+	 */
+	public static function find_no( $no, $zoho = true ) {
+		$ok = self::ready();
+		if ( is_wp_error( $ok ) ) {
+			return $ok;
+		}
+		$no  = trim( (string) $no );
+		$key = self::no_key( $no );
+		if ( strlen( $key ) < 5 || ! preg_match( '/\d/', $key ) ) {
+			return new WP_Error( 'ajcore_insurance_mail', 'The policy number is too short to search for.', array( 'status' => 400 ) );
+		}
+		$db     = AJCore_Insurance_Store::db();
+		$tbl    = self::items_table();
+		$out    = array( 'policy_no' => $no, 'found' => 0, 'added' => 0, 'errors' => array() );
+		$hits   = array();
+		$zm     = $zoho && class_exists( 'AJCore_Zoho_Mail' ) ? AJCore_Zoho_Mail::instance() : null;
+		$box    = (string) AJCore_Mail_Pipelines::instance()->settings( self::PIPELINE )['mailbox'];
+		if ( $zm && $zm->is_connected() ) {
+			$pat = '/' . self::no_pattern( $key ) . '/i';
+			$seen = array();
+			foreach ( self::search_terms( $no, $key ) as $term ) {
+				$rows = $zm->search_messages( $term, 50 );
+				if ( is_wp_error( $rows ) ) {
+					$out['errors'][] = $rows->get_error_message();
+					break;
+				}
+				foreach ( $rows as $r ) {
+					if ( isset( $seen[ $r['message_id'] ] ) ) {
+						continue;
+					}
+					$seen[ $r['message_id'] ] = true;
+					// The digit run alone may be another number: keep it when the preview or subject shows the whole one, or it is the only term.
+					if ( $term !== $key && ! preg_match( $pat, $r['subject'] . ' ' . $r['summary'] ) && strlen( $term ) < strlen( $key ) ) {
+						continue;
+					}
+					$id = self::item_for( $r, $box );
+					if ( $id < 0 ) {
+						$out['added']++;
+						$id = -$id;
+					}
+					if ( $id ) {
+						$hits[ (string) $id ] = true;
+					}
+				}
+			}
+		}
+		$pat = self::no_pattern( $key );
+		foreach ( (array) $db->get_col( $db->prepare( "SELECT id FROM `{$tbl}` WHERE pipeline = %s AND label = '' AND ( subject REGEXP %s OR summary REGEXP %s OR body REGEXP %s )", self::PIPELINE, $pat, $pat, $pat ) ) as $id ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$hits[ (string) $id ] = true;
+		}
+		foreach ( (array) $db->get_col( $db->prepare( 'SELECT source_ref FROM `' . AJCore_Insurance_Store::t( 'documents' ) . "` WHERE deleted_at IS NULL AND ( source_ref LIKE 'mail:%%' OR source_ref LIKE 'rentec-%%' ) AND text REGEXP %s", $pat ) ) as $ref ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$hits[ 0 === strpos( (string) $ref, 'mail:' ) ? (string) (int) substr( (string) $ref, 5 ) : (string) $ref ] = true;
+		}
+		foreach ( self::load_files() as $f ) {
+			if ( false !== strpos( self::no_key( $f['subject'] ), $key ) ) {
+				$hits[ (string) $f['id'] ] = true;
+			}
+		}
+		unset( $hits['0'] );
+		foreach ( array_keys( $hits ) as $id ) {
+			$id   = (string) $id;
+			$item = self::row( $id );
+			if ( is_wp_error( $item ) ) {
+				continue; // marketing, or a file no longer listed
+			}
+			$have = self::hints( $item );
+			if ( ! in_array( $key, array_map( array( __CLASS__, 'no_key' ), $have ), true ) ) {
+				$have[] = $no;
+				self::put( $id, array( 'hints' => wp_json_encode( array_values( $have ) ) ) );
+			}
+			$out['found']++;
+		}
+		$done         = (array) get_option( self::SEARCHED_OPTION, array() );
+		$done[ $key ] = gmdate( 'Y-m-d H:i:s' );
+		update_option( self::SEARCHED_OPTION, $done, false );
+		self::$known    = null;
+		self::$mentions = null;
+		$out['errors']  = array_values( array_unique( $out['errors'] ) );
+		return $out;
+	}
+
+	/**
+	 * The pipeline email for a Zoho search hit: the same message, or the shared-mailbox copy (same subject and sender,
+	 * received within 3 hours). Not there yet: stored as a new email (returned negative). 0 = not ours to store.
+	 */
+	private static function item_for( array $r, $mailbox ) {
+		$db  = AJCore_Insurance_Store::db();
+		$tbl = self::items_table();
+		$id  = (int) $db->get_var( $db->prepare( "SELECT id FROM `{$tbl}` WHERE pipeline = %s AND message_id = %s", self::PIPELINE, $r['message_id'] ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+		if ( $id ) {
+			return $id;
+		}
+		$from = strtolower( (string) $r['from_email'] );
+		if ( '' !== $from && strtolower( (string) $mailbox ) === $from ) {
+			return 0; // our own mail sent from insurance@ (a reminder), not a paper about the policy
+		}
+		if ( '' !== (string) $r['received_at'] ) {
+			$t  = strtotime( $r['received_at'] . ' UTC' );
+			$id = (int) $db->get_var( $db->prepare( "SELECT id FROM `{$tbl}` WHERE pipeline = %s AND subject = %s AND sender LIKE %s AND received_at BETWEEN %s AND %s ORDER BY id LIMIT 1", self::PIPELINE, mb_substr( (string) $r['subject'], 0, 500 ), '%' . $db->esc_like( $from ) . '%', gmdate( 'Y-m-d H:i:s', $t - 3 * HOUR_IN_SECONDS ), gmdate( 'Y-m-d H:i:s', $t + 3 * HOUR_IN_SECONDS ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL
+			if ( $id ) {
+				return $id;
+			}
+		}
+		$sender = trim( $r['from_name'] . ' <' . $r['from_email'] . '>' );
+		$db->insert( $tbl, array(
+			'pipeline'    => self::PIPELINE,
+			'message_id'  => (string) $r['message_id'],
+			'subject'     => mb_substr( (string) $r['subject'], 0, 500 ),
+			'sender'      => mb_substr( $sender, 0, 255 ),
+			'summary'     => (string) $r['summary'],
+			'received_at' => '' !== (string) $r['received_at'] ? $r['received_at'] : current_time( 'mysql', true ),
+			'stage'       => 'new',
+			'label'       => class_exists( 'AJCore_Marketing' ) && AJCore_Marketing::is_marketing_sender( $sender ) ? 'marketing' : '',
+			'created_at'  => current_time( 'mysql' ),
+			'updated_at'  => current_time( 'mysql' ),
+		) );
+		return $db->insert_id ? -(int) $db->insert_id : 0;
+	}
+
+	/**
+	 * find_no() for every policy with a number, those never looked for (or $again) first, within $budget seconds.
+	 * Returns searched, found, added, left, errors.
+	 */
+	public static function find_all( $again = false, $budget = 20 ) {
+		$ok = self::ready();
+		if ( is_wp_error( $ok ) ) {
+			return $ok;
+		}
+		$t0   = microtime( true );
+		$done = (array) get_option( self::SEARCHED_OPTION, array() );
+		$out  = array( 'searched' => 0, 'found' => 0, 'added' => 0, 'left' => 0, 'errors' => array() );
+		$todo = array();
+		foreach ( AJCore_Insurance_Store::policies() as $pol ) {
+			$k = self::no_key( $pol['policy_no'] );
+			if ( strlen( $k ) >= 5 && preg_match( '/\d/', $k ) && ( $again || ! isset( $done[ $k ] ) ) ) {
+				$todo[ $k ] = (string) $pol['policy_no'];
+			}
+		}
+		foreach ( $todo as $no ) {
+			if ( microtime( true ) - $t0 > $budget ) {
+				$out['left']++;
+				continue;
+			}
+			$r = self::find_no( $no );
+			if ( is_wp_error( $r ) ) {
+				$out['errors'][] = $r->get_error_message();
+				continue;
+			}
+			$out['searched']++;
+			$out['found'] += $r['found'];
+			$out['added'] += $r['added'];
+			$out['errors'] = array_merge( $out['errors'], $r['errors'] );
+		}
+		$out['errors'] = array_values( array_unique( $out['errors'] ) );
+		return $out;
+	}
+
 	// ── history ─────────────────────────────────────────────────────────────────
 
 	/**
@@ -718,7 +952,7 @@ class AJCore_Insurance_Mail {
 			$f     = AJCore_Insurance_Store::unjson( $item['facts'] );
 			$kind  = (string) $item['kind'];
 			$amt   = null === $item['amount'] || '' === $item['amount'] ? null : (float) $item['amount'];
-			$nos   = self::rule_nos( $f );
+			$nos   = self::with_hints( self::rule_nos( $f ), $item );
 			$paid  = 'payment' === $kind;
 			$day   = substr( (string) $item['received_at'], 0, 10 );
 			$base  = array(

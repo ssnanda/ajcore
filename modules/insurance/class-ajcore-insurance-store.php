@@ -24,7 +24,7 @@ class AJCore_Insurance_Store {
 
 	const OPTION        = 'ajcore_insurance';
 	const SCHEMA_OPTION = 'ajcore_insurance_schema';
-	const SCHEMA        = 3; // 2: aj_ins_mail, 3: aj_ins_files
+	const SCHEMA        = 4; // 2: aj_ins_mail, 3: aj_ins_files, 4: hints on both
 	const GROUPS        = array( 'ours', 'renters', 'owners' );
 	const FOLDER        = 'ajcore-insurance';
 
@@ -293,6 +293,7 @@ class AJCore_Insurance_Store {
 				note TEXT NULL,
 				done VARCHAR(16) NOT NULL DEFAULT '',
 				done_by VARCHAR(191) NOT NULL DEFAULT '',
+				hints TEXT NULL,
 				PRIMARY KEY (item_id)",
 			// One insurance file stored in Rentec (ref "<account>-<file id>") and what was read from it. Same columns as "mail".
 			'files'     => "ref VARCHAR(96) NOT NULL,
@@ -303,6 +304,7 @@ class AJCore_Insurance_Store {
 				note TEXT NULL,
 				done VARCHAR(16) NOT NULL DEFAULT '',
 				done_by VARCHAR(191) NOT NULL DEFAULT '',
+				hints TEXT NULL,
 				PRIMARY KEY (ref)",
 			'changes'   => "id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
 				policy_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
@@ -317,6 +319,12 @@ class AJCore_Insurance_Store {
 		);
 		foreach ( $sql as $name => $cols ) {
 			$db->query( 'CREATE TABLE IF NOT EXISTS `' . self::t( $name ) . "` ( {$cols} ) {$c}" ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		}
+		// 4: policy numbers staff typed that were found in the email or file (AJCore_Insurance_Mail::find_no()).
+		foreach ( array( 'mail', 'files' ) as $name ) {
+			if ( ! $db->get_var( $db->prepare( 'SHOW COLUMNS FROM `' . self::t( $name ) . '` LIKE %s', 'hints' ) ) ) { // phpcs:ignore WordPress.DB.PreparedSQL
+				$db->query( 'ALTER TABLE `' . self::t( $name ) . '` ADD COLUMN hints TEXT NULL' ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+			}
 		}
 		update_option( self::SCHEMA_OPTION, self::SCHEMA, false );
 		return $done = true;

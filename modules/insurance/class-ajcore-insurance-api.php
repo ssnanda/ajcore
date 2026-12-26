@@ -78,6 +78,7 @@ class AJCore_Insurance_API {
 			array( 'GET', '/ops/insurance/inbox', 'insurance@ emails (Mail Pipeline) and insurance files in Rentec, with what was read from them, the policies they propose and a state.' ),
 			array( 'POST', '/ops/insurance/inbox/{id}/{fetch|read|edit|file|done|ignore|reopen}', 'id: email number or rentec-{account}-{file id}. fetch: text and PDFs from Zoho, or the Rentec file; read: save the policies AJOps extracted (policies[], texts{}); edit: correct one field of it (index, field, value), kept when read again; file: create / update the policy (index); ignore: not ours, also for other emails about the same policy number.' ),
 			array( 'POST', '/ops/insurance/inbox/file-ready', 'File every ready proposal.' ),
+			array( 'POST', '/ops/insurance/find-mail', 'policy_id or policy_no: link every insurance@ email and Rentec file naming that number (stored text, read files, Zoho search; older mail is brought in). all=1: every policy not searched yet (again=1: all of them), 20 s per call, left = still to do.' ),
 			array( 'POST', '/ops/insurance/inbox/auto-run', 'AJOps reports its hourly AI read: read, failed, error.' ),
 			array( 'POST', '/ops/insurance/documents/{id}/read', 'Save the policy AJOps extracted from an uploaded document.' ),
 			array( 'POST', '/ops/insurance/links/send', 'Email the upload link: party_key, to[], subject, body.' ),
@@ -112,6 +113,7 @@ class AJCore_Insurance_API {
 		$r( '/inbox', 'GET', 'inbox' );
 		$r( '/inbox/file-ready', 'POST', 'inbox_file_ready' );
 		$r( '/inbox/auto-run', 'POST', 'inbox_auto_run' );
+		$r( '/find-mail', 'POST', 'find_mail' );
 		$r( '/inbox/(?P<id>\d+|rentec-[\w-]+-\d+)/(?P<do>fetch|read|edit|file|done|ignore|reopen)', 'POST', 'inbox_do' );
 		$r( '/documents/(?P<id>\d+)/read', 'POST', 'document_read' );
 	}
@@ -180,14 +182,49 @@ class AJCore_Insurance_API {
 			$k             = '' !== $d['party_key'] ? $d['party_key'] : 'p:' . $d['property_key'];
 			$pending[ $k ] = ( $pending[ $k ] ?? 0 ) + (int) $d['n'];
 		}
-		$rank = array( 'active' => 0, 'expiring' => 1, 'no_date' => 2, 'expired' => 3, 'cancelled' => 4 );
-		$best = static function ( array $list ) use ( $rank ) {
-			usort( $list, static function ( $a, $b ) use ( $rank ) {
+		$rank  = array( 'active' => 0, 'expiring' => 1, 'no_date' => 2, 'expired' => 3, 'cancelled' => 4 );
+		$today = current_time( 'Y-m-d' );
+		// A row's policies are its terms. The row shows the term running today; a term that starts later is "next".
+		$later = static function ( array $pol ) use ( $today ) {
+			return '' !== (string) $pol['effective_date'] && (string) $pol['effective_date'] > $today && ! in_array( $pol['status'], array( 'expired', 'cancelled' ), true );
+		};
+		$best = static function ( array $list ) use ( $rank, $later ) {
+			usort( $list, static function ( $a, $b ) use ( $rank, $later ) {
+				$la = (int) $later( $a );
+				$lb = (int) $later( $b );
+				if ( $la !== $lb ) {
+					return $la - $lb; // running now before starting later
+				}
 				$ra = $rank[ $a['status'] ] ?? 9;
 				$rb = $rank[ $b['status'] ] ?? 9;
 				return $ra !== $rb ? $ra - $rb : strcmp( (string) $b['expiry_date'], (string) $a['expiry_date'] );
 			} );
 			return $list ? $list[0] : null;
+		};
+		// Every term of a row, latest start first. Renters: only the running and later ones (an ended term is of no use).
+		$terms = static function ( array $list ) use ( $grp, $later, $today ) {
+			$out = array();
+			foreach ( $list as $pol ) {
+				if ( 'renters' === $grp && in_array( $pol['status'], array( 'expired', 'cancelled' ), true ) ) {
+					continue;
+				}
+				$out[] = array(
+					'id'             => (int) $pol['id'],
+					'policy_no'      => (string) $pol['policy_no'],
+					'carrier'        => (string) $pol['carrier'],
+					'policy_type'    => (string) $pol['policy_type'],
+					'party_name'     => (string) $pol['party_name'],
+					'premium'        => $pol['premium'],
+					'effective_date' => (string) $pol['effective_date'],
+					'expiry_date'    => (string) $pol['expiry_date'],
+					'status'         => (string) $pol['status'],
+					'upcoming'       => $later( $pol ),
+				);
+			}
+			usort( $out, static function ( $a, $b ) {
+				return strcmp( $b['effective_date'] . $b['expiry_date'], $a['effective_date'] . $a['expiry_date'] );
+			} );
+			return $out;
 		};
 		$by = static function ( $field ) use ( $policies ) {
 			$out = array();
@@ -198,7 +235,7 @@ class AJCore_Insurance_API {
 			}
 			return $out;
 		};
-		$row = static function ( $key, $name, $email, $prop_key, $prop_label, $kind, array $list ) use ( $best, $links, $pending ) {
+		$row = static function ( $key, $name, $email, $prop_key, $prop_label, $kind, array $list ) use ( $best, $links, $pending, $terms ) {
 			$pol = $best( $list );
 			return array(
 				'key'            => $key,
@@ -209,6 +246,7 @@ class AJCore_Insurance_API {
 				'kind'           => $kind,
 				'policy'         => $pol,
 				'policy_count'   => count( $list ),
+				'terms'          => $terms( $list ),
 				'status'         => $pol ? $pol['status'] : 'missing',
 				'link'           => '' !== $key && isset( $links[ $key ] ) ? $links[ $key ] : null,
 				'pending'        => (int) ( $pending[ '' !== $key ? $key : 'p:' . $prop_key ] ?? 0 ),
@@ -601,6 +639,26 @@ class AJCore_Insurance_API {
 	public static function inbox_file_ready() {
 		$e = self::off();
 		return $e ? $e : self::reply( AJCore_Insurance_Mail::file_ready() );
+	}
+
+	public static function find_mail( WP_REST_Request $req ) {
+		if ( $e = self::off() ) {
+			return $e;
+		}
+		AJCore_Insurance_Store::ensure_schema();
+		$b = self::body( $req );
+		if ( ! empty( $b['all'] ) ) {
+			return self::reply( AJCore_Insurance_Mail::find_all( ! empty( $b['again'] ) ) );
+		}
+		$no = (string) ( $b['policy_no'] ?? '' );
+		if ( ! empty( $b['policy_id'] ) ) {
+			$pol = AJCore_Insurance_Store::policy( (int) $b['policy_id'] );
+			if ( ! $pol ) {
+				return new WP_Error( 'ajcore_insurance_policy', 'Policy not found.', array( 'status' => 404 ) );
+			}
+			$no = (string) $pol['policy_no'];
+		}
+		return self::reply( AJCore_Insurance_Mail::find_no( $no ) );
 	}
 
 	public static function inbox_auto_run( WP_REST_Request $req ) {

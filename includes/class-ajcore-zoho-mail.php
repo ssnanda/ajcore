@@ -678,6 +678,22 @@ class AJCore_Zoho_Mail {
 
 	/** One message's details from the Shared Mailbox API (a summary plus the real folderId; no body). */
 	public function get_message( $message_id, $address = '' ) {
+		$own = self::own_ref( $message_id );
+		if ( $own ) { // a copy in the login's own mailbox, found by search_messages()
+			$res = $this->api_request( '/accounts/' . rawurlencode( $own['account'] ) . '/folders/' . rawurlencode( $own['folder'] ) . '/messages/' . rawurlencode( $own['id'] ) . '/details' );
+			if ( is_wp_error( $res ) ) {
+				return $res;
+			}
+			if ( 200 !== $res['status'] ) {
+				return new WP_Error( 'zoho_mail_api_error', sprintf( __( 'Zoho Mail API returned HTTP %1$d: %2$s', 'ajcore' ), $res['status'], substr( $res['raw'], 0, 300 ) ) );
+			}
+			$d = isset( $res['data']['data'] ) && is_array( $res['data']['data'] ) ? $res['data']['data'] : array();
+			$d['folderId']  = $own['folder'];
+			$d['createdAt'] = $d['createdAt'] ?? ( $d['receivedTime'] ?? ( $d['sentDateInGMT'] ?? '' ) );
+			$d['senderName'] = $d['senderName'] ?? ( $d['sender'] ?? '' );
+			$d['hasAttachments'] = $d['hasAttachments'] ?? ( $d['hasAttachment'] ?? '' );
+			return $d;
+		}
 		$data = $this->shared_get( '/messages/' . rawurlencode( (string) $message_id ), array(), $address );
 		return is_wp_error( $data ) ? $data : ( isset( $data['data'] ) && is_array( $data['data'] ) ? $data['data'] : array() );
 	}
@@ -915,6 +931,10 @@ class AJCore_Zoho_Mail {
 	 * the Toolbox app) and read through the regular account endpoints. Returns [ account, folder, id ] or null ($debug says why).
 	 */
 	private function locate_message( $message_id, array $details, &$debug, $insurance = false ) {
+		$own = self::own_ref( $message_id );
+		if ( $own ) {
+			return $own;
+		}
 		$acct   = trim( (string) $this->get_settings()['zoho_mail_account_id'] );
 		$folder = self::deep_string( $details, array( 'folderId' ) );
 		if ( '' !== $folder && '' !== $acct ) {
@@ -1088,6 +1108,9 @@ class AJCore_Zoho_Mail {
 	 * array( text, html ) when a field holds more than the short preview, else null; $notes gets what came back.
 	 */
 	private function shared_body_fields( $message_id, array $details, $address, &$notes ) {
+		if ( self::own_ref( $message_id ) ) {
+			return null; // not a shared-mailbox message: read from the own mailbox
+		}
 		$summary = self::deep_string( $details, array( 'summary' ) );
 		// Zoho's V2 "Get a message" now returns the shared message itself; older responses only carry the body when
 		// `fields` asks for it. Try the plain call first, then the explicit field list.
@@ -1215,6 +1238,53 @@ class AJCore_Zoho_Mail {
 	}
 
 	/**
+	 * Message id of a copy in the login's own mailbox, as search_messages() returns it: "own:<account>:<folder>:<id>".
+	 * Returns [ account, folder, id ] or null for a shared-mailbox id.
+	 */
+	public static function own_ref( $message_id ) {
+		return preg_match( '/^own:(\d+):(\d+):(\d+)$/', (string) $message_id, $m ) ? array( 'account' => $m[1], 'folder' => $m[2], 'id' => $m[3] ) : null;
+	}
+
+	/**
+	 * Mail in the login's own mailbox (where group mail is delivered too) whose text contains $term, newest first, in
+	 * the shape of get_recent_messages(); message_id is an own_ref() id. Zoho's search has no shared-mailbox version.
+	 */
+	public function search_messages( $term, $limit = 50 ) {
+		$acct = trim( (string) $this->get_settings()['zoho_mail_account_id'] );
+		$term = trim( preg_replace( '/[^\p{L}\p{N}]+/u', ' ', (string) $term ) );
+		if ( '' === $acct ) {
+			return new WP_Error( 'zoho_mail_no_account', __( 'No Zoho account id (use Test Connection once).', 'ajcore' ) );
+		}
+		if ( '' === $term ) {
+			return array();
+		}
+		$key = false !== strpos( $term, ' ' ) ? 'entire:"' . $term . '"' : 'entire:' . $term;
+		$res = $this->api_request( '/accounts/' . rawurlencode( $acct ) . '/messages/search', array( 'searchKey' => $key, 'limit' => max( 1, min( 200, (int) $limit ) ), 'includeto' => 'true' ) );
+		if ( is_wp_error( $res ) ) {
+			return $res;
+		}
+		if ( 200 !== $res['status'] ) {
+			return new WP_Error( 'zoho_mail_api_error', sprintf( __( 'Zoho search returned HTTP %1$d: %2$s', 'ajcore' ), $res['status'], substr( $res['raw'], 0, 300 ) ) );
+		}
+		$out = array();
+		foreach ( (array) ( $res['data']['data'] ?? array() ) as $r ) {
+			if ( ! is_array( $r ) || empty( $r['messageId'] ) || empty( $r['folderId'] ) ) {
+				continue;
+			}
+			$out[] = array(
+				'message_id'     => 'own:' . $acct . ':' . $r['folderId'] . ':' . $r['messageId'],
+				'subject'        => html_entity_decode( (string) ( $r['subject'] ?? '' ), ENT_QUOTES, 'UTF-8' ) ?: __( '(no subject)', 'ajcore' ),
+				'from_name'      => html_entity_decode( (string) ( $r['sender'] ?? '' ), ENT_QUOTES, 'UTF-8' ),
+				'from_email'     => self::email_only( (string) ( $r['fromAddress'] ?? '' ) ),
+				'summary'        => html_entity_decode( (string) ( $r['summary'] ?? '' ), ENT_QUOTES, 'UTF-8' ),
+				'received_at'    => $this->timestamp_to_mysql( $r['receivedTime'] ?? '' ),
+				'has_attachment' => ! empty( $r['hasAttachment'] ) && '0' !== (string) $r['hasAttachment'],
+			);
+		}
+		return $out;
+	}
+
+	/**
 	 * One message in the pipeline's normalized shape: subject, sender, date, snippet, plain-text body and its PDF
 	 * attachments (filename, attachment_id, size); photos: the same for JPG, PNG, WebP and HEIC, inline images included only for insurance. Body and attachments live behind the login's own account endpoints,
 	 * using the real folderId the Shared Mailbox API reports.
@@ -1328,6 +1398,9 @@ class AJCore_Zoho_Mail {
 	 * to download them, the error names the files, so the pipeline still shows what is attached. $photos gets the photos.
 	 */
 	private function shared_pdf_attachments( $message_id, $address = '', &$photos = array(), $insurance = false ) {
+		if ( self::own_ref( $message_id ) ) {
+			return new WP_Error( 'zoho_mail_own_copy', 'own-mailbox copy' ); // listed from the own mailbox instead
+		}
 		$names  = array();
 		$errors = array();
 		foreach ( array( array( '/messages/' . rawurlencode( $message_id ) . '/attachments', array() ), array( '/messages/' . rawurlencode( $message_id ), array( 'includeAttachments' => 'true' ) ) ) as $call ) {
