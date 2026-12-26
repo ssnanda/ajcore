@@ -230,6 +230,97 @@ class AJCore_Insurance_History {
 		return $out;
 	}
 
+	/**
+	 * Policies on file from before renewals added terms (2026-12-25) hold every term in one record: the record has the
+	 * newest dates, the earlier terms live only in their emails. This makes each earlier term its own policy record on the
+	 * same row (same number, company, kind, tenant / owner, property) with that term's dates and premium, and moves the files
+	 * read from that term's papers onto it. A term already on file (same number and end date) is left alone.
+	 * $run false: only the list of what would be made. Returns terms[] (policy_id, label, policy_no, effective_date,
+	 * expiry_date, premium, files), made.
+	 */
+	public static function split_terms( $run = false ) {
+		$db   = AJCore_Insurance_Store::db();
+		$have = array(); // no_key => [ end date => true ]
+		$all  = (array) $db->get_results( 'SELECT * FROM `' . AJCore_Insurance_Store::t( 'policies' ) . '` WHERE deleted_at IS NULL ORDER BY id', ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL
+		foreach ( $all as $pol ) {
+			$k = AJCore_Insurance_Mail::no_key( $pol['policy_no'] );
+			if ( '' !== $k && ! empty( $pol['expiry_date'] ) ) {
+				$have[ $k ][ (string) $pol['expiry_date'] ] = true;
+			}
+		}
+		$out = array( 'terms' => array(), 'made' => 0 );
+		foreach ( $all as $pol ) {
+			$k   = AJCore_Insurance_Mail::no_key( $pol['policy_no'] );
+			$end = (string) $pol['expiry_date'];
+			if ( '' === $k || '' === $end ) {
+				continue;
+			}
+			$from   = (string) $pol['effective_date'];
+			$events = AJCore_Insurance_Mail::mentions()[ $k ] ?? array();
+			foreach ( self::sum( $k, $pol )['terms'] as $t ) {
+				$x = (string) $t['expiry_date'];
+				// An earlier term: ends by the time this record's term starts (or, without a start, 300+ days before its end).
+				$earlier = '' !== $from ? $x <= $from : self::days( $x, $end ) >= 300 && $x < $end;
+				if ( '' === $x || ! $earlier || isset( $have[ $k ][ $x ] ) ) {
+					continue;
+				}
+				$files = array();
+				foreach ( $events as $e ) {
+					if ( (string) $e['expiry_date'] !== $x ) {
+						continue;
+					}
+					foreach ( array_merge( $e['document_id'] ? array( (int) $e['document_id'] ) : array(), array_column( (array) $e['documents'], 'id' ) ) as $doc_id ) {
+						$d = AJCore_Insurance_Store::document( (int) $doc_id );
+						if ( $d && (int) $d['policy_id'] === (int) $pol['id'] ) {
+							$files[ (int) $doc_id ] = true;
+						}
+					}
+				}
+				$row = array(
+					'policy_id'      => (int) $pol['id'],
+					'label'          => trim( (string) $pol['property_label'] . ( '' !== (string) $pol['party_name'] ? ' · ' . $pol['party_name'] : '' ), ' ·' ),
+					'policy_no'      => (string) $pol['policy_no'],
+					'carrier'        => (string) $pol['carrier'],
+					'effective_date' => '' !== (string) $t['effective_date'] ? (string) $t['effective_date'] : '',
+					'expiry_date'    => $x,
+					'premium'        => $t['premium'],
+					'files'          => count( $files ),
+				);
+				$have[ $k ][ $x ] = true; // not twice, also when two records share the number
+				if ( $run ) {
+					$new = AJCore_Insurance_Store::save_policy( array(
+						'grp'            => $pol['grp'],
+						'party_key'      => $pol['party_key'],
+						'party_name'     => $pol['party_name'],
+						'property_key'   => $pol['property_key'],
+						'property_label' => $pol['property_label'],
+						'carrier'        => $pol['carrier'],
+						'policy_no'      => $pol['policy_no'],
+						'policy_type'    => $pol['policy_type'],
+						'named_insured'  => $pol['named_insured'],
+						'effective_date' => $row['effective_date'],
+						'expiry_date'    => $x,
+						'premium'        => null === $t['premium'] ? '' : (string) $t['premium'],
+						'source'         => 'split',
+						'notes'          => sprintf( 'Earlier term, split from policy #%d.', (int) $pol['id'] ),
+					) );
+					if ( is_wp_error( $new ) ) {
+						$row['error'] = $new->get_error_message();
+					} else {
+						foreach ( array_keys( $files ) as $doc_id ) {
+							$db->update( AJCore_Insurance_Store::t( 'documents' ), array( 'policy_id' => (int) $new['id'] ), array( 'id' => $doc_id ) );
+						}
+						AJCore_Insurance_Store::log( 'term_split', (int) $pol['id'], 0, array( 'new_policy' => (int) $new['id'], 'expiry_date' => $x ) );
+						$row['new_id'] = (int) $new['id'];
+						$out['made']++;
+					}
+				}
+				$out['terms'][] = $row;
+			}
+		}
+		return $out;
+	}
+
 	/** Staff add a payment (date, amount, receipt_no) or take one back (remove = its id). */
 	public static function payment( $id, array $b ) {
 		$pol = AJCore_Insurance_Store::policy( $id );

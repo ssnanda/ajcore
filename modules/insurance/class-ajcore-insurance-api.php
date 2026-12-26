@@ -79,6 +79,7 @@ class AJCore_Insurance_API {
 			array( 'POST', '/ops/insurance/inbox/{id}/{fetch|read|edit|file|done|ignore|reopen}', 'id: email number or rentec-{account}-{file id}. fetch: text and PDFs from Zoho, or the Rentec file; read: save the policies AJOps extracted (policies[], texts{}); edit: correct one field of it (index, field, value), kept when read again; file: create / update the policy (index); ignore: not ours, also for other emails about the same policy number.' ),
 			array( 'POST', '/ops/insurance/inbox/file-ready', 'File every ready proposal.' ),
 			array( 'POST', '/ops/insurance/find-mail', 'policy_id or policy_no: link every insurance@ email and Rentec file naming that number (stored text, read files, Zoho search; older mail is brought in). all=1: every policy not searched yet (again=1: all of them), 20 s per call, left = still to do.' ),
+			array( 'POST', '/ops/insurance/split-terms', 'Policies holding several terms (from before renewals added terms): each earlier term becomes its own policy on the same row, with its files. run=1 makes them; without it, only the list.' ),
 			array( 'POST', '/ops/insurance/inbox/auto-run', 'AJOps reports its hourly AI read: read, failed, error.' ),
 			array( 'POST', '/ops/insurance/documents/{id}/read', 'Save the policy AJOps extracted from an uploaded document.' ),
 			array( 'POST', '/ops/insurance/links/send', 'Email the upload link: party_key, to[], subject, body.' ),
@@ -114,6 +115,7 @@ class AJCore_Insurance_API {
 		$r( '/inbox/file-ready', 'POST', 'inbox_file_ready' );
 		$r( '/inbox/auto-run', 'POST', 'inbox_auto_run' );
 		$r( '/find-mail', 'POST', 'find_mail' );
+		$r( '/split-terms', 'POST', 'split_terms' );
 		$r( '/inbox/(?P<id>\d+|rentec-[\w-]+-\d+)/(?P<do>fetch|read|edit|file|done|ignore|reopen)', 'POST', 'inbox_do' );
 		$r( '/documents/(?P<id>\d+)/read', 'POST', 'document_read' );
 	}
@@ -659,6 +661,14 @@ class AJCore_Insurance_API {
 			$no = (string) $pol['policy_no'];
 		}
 		return self::reply( AJCore_Insurance_Mail::find_no( $no ) );
+	}
+
+	public static function split_terms( WP_REST_Request $req ) {
+		if ( $e = self::off() ) {
+			return $e;
+		}
+		AJCore_Insurance_Store::ensure_schema();
+		return self::reply( AJCore_Insurance_History::split_terms( ! empty( self::body( $req )['run'] ) ) );
 	}
 
 	public static function inbox_auto_run( WP_REST_Request $req ) {

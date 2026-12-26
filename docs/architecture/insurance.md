@@ -194,3 +194,10 @@ Find by policy # + terms (user, 2026-12-25; built, untested):
    the latest term ends (no start: ends 300+ days later) is proposed as a new policy record on the same row ("Add term", ready).
    A paper for an earlier term goes on that term (matched by number + end date). A policy without an end date still takes the
    paper's dates. Trashing an `own:` email in the Mail Pipeline fails (it is not in the shared mailbox).
+8. [x] Split earlier terms (user, 2026-12-25): Settings → Insurance → "Split earlier terms": Preview, then Split. Each earlier term
+   found in a policy's emails (`AJCore_Insurance_History::split_terms`, `POST /ops/insurance/split-terms`) becomes its own
+   policy on the same row (source `split`), with the files read from that term's papers. Staff payments stay on the record
+   they were added to. Running it again finds nothing new.
+9. [x] Insurance agent login (user, 2026-12-25): Settings → Staff → add the person, Sections → None, Insurance → Edit. Such a
+   login starts on /insurance (no Dashboard sections), gets no Live Chat socket (ws-token refuses without Live Chat access),
+   no Stripe Sync, no global search, and no Insurance → Settings tab. Rentec's own file link in the Inbox needs Rentec access.
