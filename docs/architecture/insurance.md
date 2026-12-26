@@ -190,5 +190,7 @@ Find by policy # + terms (user, 2026-12-25; built, untested):
 6. [x] One row = many terms; each term is its own policy (number, company, premium, dates). Row click lists the terms
    (Renters: running and later only) with cells to edit and + Term (starts when the latest ends). The board shows the term
    running today; a later one shows "Next from <date>".
-Not yet: a renewal email for the same number still moves that policy's dates on (old term kept in history) instead of
-adding a new term. Trashing an `own:` email in the Mail Pipeline fails (it is not in the shared mailbox).
+7. [x] Renewals add a term (user, 2026-12-25): a paper for a number on file that ends later and starts at most 31 days before
+   the latest term ends (no start: ends 300+ days later) is proposed as a new policy record on the same row ("Add term", ready).
+   A paper for an earlier term goes on that term (matched by number + end date). A policy without an end date still takes the
+   paper's dates. Trashing an `own:` email in the Mail Pipeline fails (it is not in the shared mailbox).

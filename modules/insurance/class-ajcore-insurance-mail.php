@@ -194,7 +194,7 @@ class AJCore_Insurance_Mail {
 			return self::$index;
 		}
 		$p  = AJCore_Insurance_Store::parties();
-		$ix = array( 'renter' => array(), 'unit' => array(), 'building' => array(), 'owner' => array(), 'policy' => array(), 'former' => array(), 'place' => array(), 'ours' => AJCore_Insurance_Store::settings()['our_owners'] );
+		$ix = array( 'renter' => array(), 'unit' => array(), 'building' => array(), 'owner' => array(), 'policy' => array(), 'terms' => array(), 'former' => array(), 'place' => array(), 'ours' => AJCore_Insurance_Store::settings()['our_owners'] );
 		foreach ( $p['tenants'] as $t ) {
 			$ix['renter'][ substr( strrchr( (string) $t['key'], ':' ), 1 ) ] = $t;
 			$unit = substr( strrchr( ':' . $t['property_key'], ':' ), 1 );
@@ -219,7 +219,10 @@ class AJCore_Insurance_Mail {
 		foreach ( AJCore_Insurance_Store::policies() as $pol ) {
 			$k = self::no_key( $pol['policy_no'] );
 			if ( '' !== $k && ! isset( $ix['policy'][ $k ] ) ) {
-				$ix['policy'][ $k ] = $pol;
+				$ix['policy'][ $k ] = $pol; // latest end first: the newest term
+			}
+			if ( '' !== $k && '' !== (string) $pol['expiry_date'] && ! isset( $ix['terms'][ $k ][ $pol['expiry_date'] ] ) ) {
+				$ix['terms'][ $k ][ (string) $pol['expiry_date'] ] = $pol; // each term by its end date
 			}
 		}
 		return self::$index = $ix;
@@ -303,6 +306,24 @@ class AJCore_Insurance_Mail {
 	/** A bill, payment or notice that names a policy without its term: it belongs in the policy's history, it is not a policy paper. */
 	private static function bare( array $p ) {
 		return '' === (string) ( $p['expiry_date'] ?? '' ) && in_array( (string) ( $p['event'] ?? '' ), array( 'bill', 'payment', 'past_due', 'cancellation', 'reinstatement', 'inspection', 'audit', 'application', 'other' ), true );
+	}
+
+	/**
+	 * The paper is a later term of the policy on file, not the same one: it ends after it and starts at most 31 days before
+	 * that one ends (renewals start on, or just before, the old end). Without a start, it ends at least 300 days later.
+	 * A policy on file without an end date gets this one's dates instead (staff typed only the number).
+	 */
+	private static function next_term( array $r, array $cur ) {
+		$end  = (string) ( $r['expiry_date'] ?? '' );
+		$old  = (string) $cur['expiry_date'];
+		$from = (string) ( $r['effective_date'] ?? '' );
+		if ( '' === $end || '' === $old || $end <= $old ) {
+			return false;
+		}
+		if ( '' !== $from ) {
+			return $from >= gmdate( 'Y-m-d', strtotime( $old . ' -31 days' ) );
+		}
+		return strtotime( $end ) - strtotime( $old ) >= 300 * DAY_IN_SECONDS;
 	}
 
 	/**
@@ -554,9 +575,20 @@ class AJCore_Insurance_Mail {
 			$r['no_fixed_expiry'] = ! empty( $p['no_fixed_expiry'] );
 			$r['vision_conflict'] = ! empty( $p['vision_conflict'] );
 			$r['document_id'] = (int) ( $p['document_id'] ?? 0 );
-			$cur              = $r['vision_conflict'] ? null : ( $ix['policy'][ self::no_key( $r['policy_no'] ) ] ?? null );
+			$cur              = $r['vision_conflict'] ? null : ( $ix['policy'][ self::no_key( $r['policy_no'] ) ] ?? null ); // the latest term with this number
+			$cur              = $cur && '' !== $r['expiry_date'] ? ( $ix['terms'][ self::no_key( $r['policy_no'] ) ][ $r['expiry_date'] ] ?? $cur ) : $cur; // a paper about an earlier term: that term
 			$set              = array();
-			if ( $cur ) {
+			$renew            = $cur && self::next_term( $r, $cur );
+			if ( $renew ) { // a later term: its own policy record next to the one on file, same place, company and kind
+				foreach ( array( 'carrier', 'policy_type', 'named_insured' ) as $k ) {
+					$r[ $k ] = '' !== (string) $r[ $k ] ? $r[ $k ] : (string) $cur[ $k ];
+				}
+				foreach ( array( 'grp', 'party_key', 'party_name', 'property_key', 'property_label' ) as $k ) {
+					$r[ $k ] = (string) $cur[ $k ];
+				}
+				$r['matched'] = 'policy';
+				$cur          = null;
+			} elseif ( $cur ) {
 				foreach ( array_diff( self::FIELDS, array( 'policy_no', 'interested_party' ) ) as $k ) {
 					if ( ( null === $cur[ $k ] || '' === (string) $cur[ $k ] ) && null !== $r[ $k ] && '' !== (string) $r[ $k ] ) {
 						$set[ $k ] = $r[ $k ];
@@ -565,7 +597,7 @@ class AJCore_Insurance_Mail {
 				if ( $r['interested_party'] && ! $cur['interested_party'] ) {
 					$set['interested_party'] = true;
 				}
-				if ( '' !== $r['expiry_date'] && $r['expiry_date'] > (string) $cur['expiry_date'] ) { // a renewal: the newer term
+				if ( '' !== $r['expiry_date'] && $r['expiry_date'] > (string) $cur['expiry_date'] ) { // the same term, later end (a change or a first date): moved on
 					$set['expiry_date'] = $r['expiry_date'];
 					if ( '' !== $r['effective_date'] ) {
 						$set['effective_date'] = $r['effective_date'];
@@ -587,6 +619,7 @@ class AJCore_Insurance_Mail {
 			$r['policy_id'] = $cur ? (int) $cur['id'] : 0;
 			$r['changes']   = array_keys( $set );
 			$r['set']       = $set;
+			$r['renewal']   = $renew;
 			// A business policy matched only by address is often a vendor's or tenant's certificate, and one
 			// in another name than the owner's may be the tenant's: staff check those.
 			// Safe to file without opening it: known policy, or a matched tenant / building and a number. Other fields may be
@@ -594,8 +627,8 @@ class AJCore_Insurance_Mail {
 			// over also needs tenant_then() or the building; a former tenant's running term is for staff.
 			$building   = 'property' === $r['matched'] && $home && ( 'ours' === $r['grp'] || self::names_meet( $r['named_insured'], $r['party_name'] ) );
 			$sure       = $ended ? $then || $building : ( 'tenant' === $r['matched'] || $building ) && empty( $p['cancelled'] );
-			$r['ended'] = 'create' === $r['action'] && $ended;
-			$r['ready'] = 'update' === $r['action'] || ( 'create' === $r['action'] && $sure && '' !== $r['policy_no'] );
+			$r['ended'] = 'create' === $r['action'] && $ended && ! $renew;
+			$r['ready'] = 'update' === $r['action'] || $renew || ( 'create' === $r['action'] && $sure && '' !== $r['policy_no'] );
 			if ( $r['vision_conflict'] ) {
 				$r['ready'] = false;
 			}
@@ -1455,12 +1488,12 @@ class AJCore_Insurance_Mail {
 		if ( 'update' === $p['action'] ) {
 			$in = $p['set'];
 		} else {
-			if ( '' === $p['grp'] || ( '' === $p['party_key'] && '' === $p['property_key'] && 'company' !== $p['matched'] ) ) {
+			if ( '' === $p['grp'] || ( '' === $p['party_key'] && '' === $p['property_key'] && 'company' !== $p['matched'] && empty( $p['renewal'] ) ) ) {
 				return new WP_Error( 'ajcore_insurance_mail', 'No tenant or property matched: open it and choose one.', array( 'status' => 400 ) );
 			}
 			$in = array_intersect_key( $p, array_flip( array_merge( self::FIELDS, array( 'grp', 'party_key', 'party_name', 'property_key', 'property_label' ) ) ) );
 			$in['source'] = (string) ( $item['source'] ?? 'email' );
-			$in['notes']  = sprintf( ( isset( $item['ref'] ) ? 'From Rentec file' : 'From email' ) . ' %s "%s".', substr( (string) $item['received_at'], 0, 10 ), $item['subject'] ) . ( '' !== $p['cancel_date'] ? ' Notice: coverage ends ' . $p['cancel_date'] . ' unless paid.' : '' );
+			$in['notes']  = ( ! empty( $p['renewal'] ) ? 'Renewal term. ' : '' ) . sprintf( ( isset( $item['ref'] ) ? 'From Rentec file' : 'From email' ) . ' %s "%s".', substr( (string) $item['received_at'], 0, 10 ), $item['subject'] ) . ( '' !== $p['cancel_date'] ? ' Notice: coverage ends ' . $p['cancel_date'] . ' unless paid.' : '' );
 		}
 		$pol = AJCore_Insurance_Store::save_policy( $in, $p['policy_id'] );
 		if ( is_wp_error( $pol ) ) {
