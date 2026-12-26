@@ -140,15 +140,26 @@ class AJCore_Page_Relay {
 		return false === $body || ! $status ? null : array( 'status' => $status, 'headers' => $headers, 'body' => (string) $body );
 	}
 
+	/**
+	 * Form fields as cURL wants them: a list field ("member_name[]") becomes member_name[0], member_name[1]…, so the
+	 * Master gets the same arrays. Only plain text was passed before, and lists were dropped (RA onboarding lost its members).
+	 */
+	private static function flatten( array $values, $prefix, array &$out ) {
+		foreach ( $values as $name => $value ) {
+			$key = '' === $prefix ? (string) $name : $prefix . '[' . $name . ']';
+			if ( is_array( $value ) ) {
+				self::flatten( $value, $key, $out );
+			} elseif ( is_scalar( $value ) ) {
+				$out[ $key ] = (string) $value;
+			}
+		}
+	}
+
 	/** The visitor's form, text fields and uploads. A file that failed to arrive here is named in relay_upload_error. */
 	private static function post_fields() {
 		// phpcs:disable WordPress.Security
 		$fields = array();
-		foreach ( wp_unslash( $_POST ) as $name => $value ) {
-			if ( is_string( $value ) ) {
-				$fields[ $name ] = $value;
-			}
-		}
+		self::flatten( (array) wp_unslash( $_POST ), '', $fields );
 		if ( ! $fields ) {
 			return array();
 		}
