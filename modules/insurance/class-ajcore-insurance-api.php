@@ -184,9 +184,14 @@ class AJCore_Insurance_API {
 		$links    = AJCore_Insurance_Links::all();
 		$pending  = array();
 		$db       = AJCore_Insurance_Store::db();
-		foreach ( (array) $db->get_results( 'SELECT party_key, property_key, COUNT(*) AS n FROM `' . AJCore_Insurance_Store::t( 'documents' ) . "` WHERE deleted_at IS NULL AND parse_status = 'pending' GROUP BY party_key, property_key", ARRAY_A ) as $d ) { // phpcs:ignore WordPress.DB.PreparedSQL
-			$k             = '' !== $d['party_key'] ? $d['party_key'] : 'p:' . $d['property_key'];
+		foreach ( (array) $db->get_results( 'SELECT grp, party_key, property_key, COUNT(*) AS n FROM `' . AJCore_Insurance_Store::t( 'documents' ) . "` WHERE deleted_at IS NULL AND parse_status = 'pending' GROUP BY grp, party_key, property_key", ARRAY_A ) as $d ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			// A building's paper counts on that building only, not on every building of its owner.
+			$k             = '' !== $d['party_key'] && ( 'renters' === $d['grp'] || '' === $d['property_key'] ) ? $d['party_key'] : 'p:' . $d['property_key'];
 			$pending[ $k ] = ( $pending[ $k ] ?? 0 ) + (int) $d['n'];
+		}
+		$files = array(); // policy id => its files
+		foreach ( (array) $db->get_results( 'SELECT policy_id, COUNT(*) AS n FROM `' . AJCore_Insurance_Store::t( 'documents' ) . '` WHERE deleted_at IS NULL AND policy_id > 0 GROUP BY policy_id', ARRAY_A ) as $d ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$files[ (int) $d['policy_id'] ] = (int) $d['n'];
 		}
 		$rank  = array( 'active' => 0, 'expiring' => 1, 'no_date' => 2, 'expired' => 3, 'cancelled' => 4 );
 		$today = current_time( 'Y-m-d' );
@@ -241,7 +246,7 @@ class AJCore_Insurance_API {
 			}
 			return $out;
 		};
-		$row = static function ( $key, $name, $email, $prop_key, $prop_label, $kind, array $list ) use ( $best, $links, $pending, $terms ) {
+		$row = static function ( $key, $name, $email, $prop_key, $prop_label, $kind, array $list ) use ( $best, $links, $pending, $terms, $files ) {
 			$pol = $best( $list );
 			return array(
 				'key'            => $key,
@@ -253,9 +258,12 @@ class AJCore_Insurance_API {
 				'policy'         => $pol,
 				'policy_count'   => count( $list ),
 				'terms'          => $terms( $list ),
+				'bill'           => $pol ? AJCore_Insurance_History::last_bill( $pol['policy_no'] ) : null,
+				'emails'         => $pol ? AJCore_Insurance_History::email_count( $pol['policy_no'] ) : 0,
+				'files'          => $pol ? (int) ( $files[ (int) $pol['id'] ] ?? 0 ) : 0,
 				'status'         => $pol ? $pol['status'] : 'missing',
 				'link'           => '' !== $key && isset( $links[ $key ] ) ? $links[ $key ] : null,
-				'pending'        => (int) ( $pending[ '' !== $key ? $key : 'p:' . $prop_key ] ?? 0 ),
+				'pending'        => ( '' !== $key ? (int) ( $pending[ $key ] ?? 0 ) : 0 ) + ( '' !== $prop_key ? (int) ( $pending[ 'p:' . $prop_key ] ?? 0 ) : 0 ),
 			);
 		};
 		$rows = array();
@@ -557,6 +565,15 @@ class AJCore_Insurance_API {
 			$meta['grp'] = in_array( $req->get_param( 'grp' ), AJCore_Insurance_Store::GROUPS, true ) ? (string) $req->get_param( 'grp' ) : ( $party ? $party['grp'] : '' );
 			if ( $party ) {
 				$meta = array_merge( $meta, array( 'party_key' => $key, 'party_name' => $party['name'], 'property_key' => $party['property_key'], 'property_label' => $party['property_label'] ) );
+			}
+			$prop = (string) $req->get_param( 'property_key' ); // from a board row: that building or unit
+			$at   = AJCore_Insurance_Store::parties();
+			foreach ( '' !== $prop ? array_merge( $at['properties'], $at['places'] ) : array() as $x ) {
+				if ( (string) $x['key'] === $prop ) {
+					$meta['property_key']   = $prop;
+					$meta['property_label'] = (string) $x['label'];
+					break;
+				}
 			}
 		}
 		$id = AJCore_Insurance_Store::add_document( array( 'name' => $name, 'tmp' => (string) $f['tmp_name'], 'size' => (int) $f['size'], 'type' => $check['type'], 'ext' => $check['ext'] ), $meta );

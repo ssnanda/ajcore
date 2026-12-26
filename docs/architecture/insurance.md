@@ -217,3 +217,17 @@ Find by policy # + terms (user, 2026-12-25; built, untested):
 14. [x] Street # + unit matching for import (2026-12-25): last address fallback in `AJCore_Insurance_Transfer::place()` is
     `canon()` = street number | unit | street name without suffix words ("127 Orchard Trace Ln Apt 7" = "127-7 Orchard Trace Ln",
     "5615 Seths Dr" = "5615 Seths."), only when one Rentec property has it. Untested on the site.
+15. [x] Bills on the row (2026-12-26): Amount shows the newest amount due / paid an email names (`AJCore_Insurance_History::last_bill`,
+    board `bill`), and Find policy says the bill, payment, renewal notice and missing dates. Not saved as the premium (may be an
+    installment). Auto-Owners emails give no property and no term, only the policy #. Untested.
+16. [x] Emails and files on the row (user, 2026-12-26): "5 emails · 1 file" under Emails / files opens the policy; its files (with
+    Upload) are on top of both tabs, the emails under History. Upload on every row: onto its policy; without a policy the file
+    is stored under that property (`property_key` on `POST /documents`), read with AI, and the new-policy form opens filled in.
+    "1 file waiting" on the row opens it again. The Uploads tab is now "Unfiled files", without its own upload, and is there
+    only while files wait.
+17. [x] Status tiles (user, 2026-12-26): Insured, Missing, Expiring, Expired, Active (No date, Files waiting only when there are
+    some) are big tiles and the filter; Residential / Commercial are buttons above them, only when a tab has more than one kind.
+18. [x] Condo units (user, 2026-12-26): emails and PDFs match "127 Orchard Trace Ln Apt 7" to Rentec's "127-7 Orchard Trace Ln"
+    (`AJCore_RA_Property_Match::condo`), never to a neighbour unit. The 2026-12-25 import ran before item 14 was released, so
+    55-827237-01, -02, -03, -05 were not imported: `orchard-trace-missing.csv` in the workspace root (also fills -00's dates). A building's waiting paper counts on that building only.
+    Untested.

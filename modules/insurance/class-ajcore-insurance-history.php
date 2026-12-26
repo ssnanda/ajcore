@@ -42,6 +42,34 @@ class AJCore_Insurance_History {
 		return $out;
 	}
 
+	/**
+	 * The newest email or paper about a policy number that names an amount due or paid, for its board row; null = none.
+	 * Never saved as the premium: a bill may be an installment. Bank matches are only in get() (a query per bill).
+	 */
+	public static function last_bill( $policy_no ) {
+		$key = AJCore_Insurance_Mail::no_key( $policy_no );
+		foreach ( '' === $key ? array() : ( AJCore_Insurance_Mail::mentions()[ $key ] ?? array() ) as $e ) { // newest first
+			if ( null !== $e['amount_due'] || null !== $e['amount_paid'] ) {
+				return array(
+					'amount_due'  => null === $e['amount_due'] ? null : (float) $e['amount_due'],
+					'due_date'    => (string) $e['due_date'],
+					'amount_paid' => null === $e['amount_paid'] ? null : (float) $e['amount_paid'],
+					'paid_date'   => (string) $e['paid_date'],
+					'shared'      => (bool) $e['shared'],
+				);
+			}
+		}
+		return null;
+	}
+
+	/** How many emails name a policy number (what its History lists). */
+	public static function email_count( $policy_no ) {
+		$key = AJCore_Insurance_Mail::no_key( $policy_no );
+		return '' === $key ? 0 : count( array_filter( AJCore_Insurance_Mail::mentions()[ $key ] ?? array(), static function ( $e ) {
+			return 'email' === $e['source'];
+		} ) );
+	}
+
 	/** Events, payments and terms of one policy number. $pol: its record, or null when it was never filed. */
 	private static function sum( $key, $pol ) {
 		$events = '' === $key ? array() : ( AJCore_Insurance_Mail::mentions()[ $key ] ?? array() );
