@@ -156,6 +156,7 @@ class AJCore_Insurance_Transfer {
 		$out  = array( 'grp' => '', 'party_key' => $c['party_key'], 'party_name' => $c['party_name'], 'property_key' => $c['property_key'], 'property_label' => $c['property'], 'matched' => '' );
 		$bld  = null;
 		$ten  = null;
+		$pid  = '';
 		if ( '' !== $c['property_key'] ) {
 			foreach ( AJCore_Insurance_Store::parties()['properties'] as $b ) {
 				if ( (string) $b['key'] === $c['property_key'] ) {
@@ -187,12 +188,43 @@ class AJCore_Insurance_Transfer {
 			return array( 'grp' => 'renters', 'party_key' => (string) $ten['key'], 'party_name' => (string) $ten['name'], 'property_key' => (string) $ten['property_key'], 'property_label' => (string) $ten['property_label'], 'matched' => 'tenant' );
 		}
 		if ( $bld && ! in_array( $type, array( 'auto', 'workers_comp', 'umbrella', 'renters' ), true ) ) {
-			$ok  = (string) ( $bld['owner_key'] ?? '' );
-			$us  = 'ours' === $c['group'] || in_array( $ok, $ix['ours'], true );
-			return array( 'grp' => $us ? 'ours' : 'owners', 'party_key' => $us ? '' : $ok, 'party_name' => $us ? '' : (string) ( $ix['owner'][ $ok ]['name'] ?? '' ), 'property_key' => (string) $bld['key'], 'property_label' => (string) $bld['label'], 'matched' => 'property' );
+			$ok   = (string) ( $bld['owner_key'] ?? '' );
+			$us   = 'ours' === $c['group'] || in_array( $ok, $ix['ours'], true );
+			$unit = self::unit_of( $pid, $bld, $c['property'] ); // a unit insured on its own: its own row on Properties
+			return array( 'grp' => $us ? 'ours' : 'owners', 'party_key' => $us ? '' : $ok, 'party_name' => $us ? '' : (string) ( $ix['owner'][ $ok ]['name'] ?? '' ),
+				'property_key' => $unit ? (string) $unit['key'] : (string) $bld['key'], 'property_label' => $unit ? (string) $unit['label'] : (string) $bld['label'], 'matched' => 'property' );
 		}
 		$out['grp'] = '' !== $c['group'] ? $c['group'] : ( 'renters' === $type ? 'renters' : 'ours' );
 		return $out;
+	}
+
+	/**
+	 * The unit of $bld an address names ("314 Ardale Dr 2i" → "314 Ardale Dr., High Point · Unit 2I"): the Rentec unit the
+	 * address matched, else the one unit whose name is what follows the building's street. null = the building itself.
+	 */
+	private static function unit_of( $pid, array $bld, $address ) {
+		$ix    = AJCore_Insurance_Mail::index();
+		$units = array_filter( $ix['place'], static function ( $pl ) use ( $bld ) {
+			return (string) $pl['building'] === (string) $bld['key'] && (string) $pl['key'] !== (string) $bld['key'];
+		} );
+		if ( ! $units ) {
+			return null;
+		}
+		$hit = '' !== (string) $pid ? ( $ix['place'][ (string) $pid ] ?? null ) : null;
+		if ( $hit && isset( $units[ (string) $pid ] ) ) {
+			return $hit;
+		}
+		$want = self::norm( $address );
+		$st   = self::street( $bld['label'] );
+		$rest = 0 === strpos( $want . ' ', $st . ' ' ) ? trim( substr( $want, strlen( $st ) ) ) : '';
+		if ( '' === $rest ) {
+			return null;
+		}
+		$same = array_values( array_filter( $units, static function ( $pl ) use ( $rest ) {
+			$name = preg_split( '/ · Unit /i', (string) $pl['label'] )[1] ?? '';
+			return '' !== $name && self::norm( $name ) === $rest;
+		} ) );
+		return 1 === count( $same ) ? $same[0] : null;
 	}
 
 	/** Policies on file by number: no_key => list, latest end first. */

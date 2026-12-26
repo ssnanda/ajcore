@@ -873,6 +873,7 @@ class AJCore_Insurance_Mail {
 			$id   = (string) $id;
 			$item = self::row( $id );
 			if ( is_wp_error( $item ) ) {
+				unset( $hits[ $id ] );
 				continue; // marketing, or a file no longer listed
 			}
 			$have = self::hints( $item );
@@ -882,12 +883,69 @@ class AJCore_Insurance_Mail {
 			}
 			$out['found']++;
 		}
+		$out['ids']   = array_map( 'strval', array_keys( $hits ) );
 		$done         = (array) get_option( self::SEARCHED_OPTION, array() );
 		$done[ $key ] = gmdate( 'Y-m-d H:i:s' );
 		update_option( self::SEARCHED_OPTION, $done, false );
 		self::$known    = null;
 		self::$mentions = null;
 		$out['errors']  = array_values( array_unique( $out['errors'] ) );
+		return $out;
+	}
+
+	/**
+	 * A row with no policy number: emails and Rentec files that name its street address ("5615 Seths Dr" as "5615 Seths").
+	 * Same places as find_no(); no hint is stored (the AI reading finds the policy). Returns found, added, ids, errors.
+	 */
+	public static function find_address( $address ) {
+		$ok = self::ready();
+		if ( is_wp_error( $ok ) ) {
+			return $ok;
+		}
+		$first = trim( preg_split( '/,| · /', (string) $address )[0] );
+		if ( ! preg_match( '/^(\d+)(?:-\w+)?\s+([A-Za-z][A-Za-z\']+)/', $first, $m ) ) {
+			return new WP_Error( 'ajcore_insurance_mail', 'No street number and name to search for.', array( 'status' => 400 ) );
+		}
+		$term = $m[1] . ' ' . $m[2]; // street number and first word of the street
+		$pat  = '(^|[^0-9])' . $m[1] . '[^A-Za-z0-9]{1,3}' . preg_quote( $m[2], '/' );
+		$db   = AJCore_Insurance_Store::db();
+		$tbl  = self::items_table();
+		$out  = array( 'term' => $term, 'found' => 0, 'added' => 0, 'ids' => array(), 'errors' => array() );
+		$hits = array();
+		$zm   = class_exists( 'AJCore_Zoho_Mail' ) ? AJCore_Zoho_Mail::instance() : null;
+		$box  = (string) AJCore_Mail_Pipelines::instance()->settings( self::PIPELINE )['mailbox'];
+		if ( $zm && $zm->is_connected() ) {
+			$rows = $zm->search_messages( $term, 50 );
+			if ( is_wp_error( $rows ) ) {
+				$out['errors'][] = $rows->get_error_message();
+			} else {
+				foreach ( $rows as $r ) {
+					$id = self::item_for( $r, $box );
+					if ( $id < 0 ) {
+						$out['added']++;
+						$id = -$id;
+					}
+					if ( $id ) {
+						$hits[ (string) $id ] = true;
+					}
+				}
+			}
+		}
+		foreach ( (array) $db->get_col( $db->prepare( "SELECT id FROM `{$tbl}` WHERE pipeline = %s AND label = '' AND ( subject REGEXP %s OR summary REGEXP %s OR body REGEXP %s )", self::PIPELINE, $pat, $pat, $pat ) ) as $id ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$hits[ (string) $id ] = true;
+		}
+		foreach ( (array) $db->get_col( $db->prepare( 'SELECT source_ref FROM `' . AJCore_Insurance_Store::t( 'documents' ) . "` WHERE deleted_at IS NULL AND ( source_ref LIKE 'mail:%%' OR source_ref LIKE 'rentec-%%' ) AND text REGEXP %s", $pat ) ) as $ref ) { // phpcs:ignore WordPress.DB.PreparedSQL
+			$hits[ 0 === strpos( (string) $ref, 'mail:' ) ? (string) (int) substr( (string) $ref, 5 ) : (string) $ref ] = true;
+		}
+		unset( $hits['0'] );
+		foreach ( array_keys( $hits ) as $id ) {
+			if ( ! is_wp_error( self::row( (string) $id ) ) ) {
+				$out['ids'][] = (string) $id;
+			}
+		}
+		$out['found']  = count( $out['ids'] );
+		self::$known    = null;
+		self::$mentions = null;
 		return $out;
 	}
 

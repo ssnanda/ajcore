@@ -78,7 +78,7 @@ class AJCore_Insurance_API {
 			array( 'GET', '/ops/insurance/inbox', 'insurance@ emails (Mail Pipeline) and insurance files in Rentec, with what was read from them, the policies they propose and a state.' ),
 			array( 'POST', '/ops/insurance/inbox/{id}/{fetch|read|edit|file|done|ignore|reopen}', 'id: email number or rentec-{account}-{file id}. fetch: text and PDFs from Zoho, or the Rentec file; read: save the policies AJOps extracted (policies[], texts{}); edit: correct one field of it (index, field, value), kept when read again; file: create / update the policy (index); ignore: not ours, also for other emails about the same policy number.' ),
 			array( 'POST', '/ops/insurance/inbox/file-ready', 'File every ready proposal.' ),
-			array( 'POST', '/ops/insurance/find-mail', 'policy_id or policy_no: link every insurance@ email and Rentec file naming that number (stored text, read files, Zoho search; older mail is brought in). all=1: every policy not searched yet (again=1: all of them), 20 s per call, left = still to do.' ),
+			array( 'POST', '/ops/insurance/find-mail', 'policy_id or policy_no: link every insurance@ email and Rentec file naming that number (stored text, read files, Zoho search; older mail is brought in). all=1: every policy not searched yet (again=1: all of them), 20 s per call, left = still to do. address: emails and files naming that street number and name. ids = the items found.' ),
 			array( 'GET', '/ops/insurance/export', 'Every policy as rows (cols, rows): one row per term, for CSV.' ),
 			array( 'POST', '/ops/insurance/import', 'rows[] (columns as export): preview of what each row does (update, term, create, same, error) and where it goes; pick[] = row indexes to apply.' ),
 			array( 'POST', '/ops/insurance/split-terms', 'Policies holding several terms (from before renewals added terms): each earlier term becomes its own policy on the same row, with its files. run=1 makes them; without it, only the list.' ),
@@ -310,6 +310,12 @@ class AJCore_Insurance_API {
 			foreach ( $p['owners'] as $o ) {
 				$owners[ (string) $o['key'] ] = $o;
 			}
+			$units = array(); // building key => its units (places that are not the building itself)
+			foreach ( $p['places'] as $pl ) {
+				if ( (string) $pl['key'] !== (string) $pl['building'] ) {
+					$units[ (string) $pl['building'] ][] = $pl;
+				}
+			}
 			foreach ( $p['properties'] as $prop ) {
 				$ok    = (string) ( $prop['owner_key'] ?? '' );
 				$ours  = '' !== $ok && in_array( $ok, $s['our_owners'], true );
@@ -325,6 +331,23 @@ class AJCore_Insurance_API {
 				}
 				foreach ( $list as $x ) {
 					$used[ 'id:' . $x['id'] ] = true;
+				}
+				$own_rows = 0;
+				foreach ( $units[ (string) $prop['key'] ] ?? array() as $u ) { // a unit with a policy of its own: its own row
+					$ul = $by_prop[ $u['key'] ] ?? array();
+					if ( ! $ul ) {
+						continue;
+					}
+					foreach ( $ul as $x ) {
+						$used[ 'id:' . $x['id'] ] = true;
+					}
+					$ur        = $row( $ours ? '' : $ok, $owner ? (string) $owner['name'] : '', $owner && ! $ours ? (string) $owner['email'] : '', (string) $u['key'], (string) $u['label'], $ours ? 'ours' : 'owner', $ul );
+					$ur['grp'] = $ours ? 'ours' : 'owners';
+					$rows[]    = $ur;
+					$own_rows++;
+				}
+				if ( $own_rows && ! $list ) {
+					continue; // its units are insured one by one: no row for the building itself
 				}
 				$r        = $row( $ours ? '' : $ok, $owner ? (string) $owner['name'] : '', $owner && ! $ours ? (string) $owner['email'] : '', (string) $prop['key'], (string) $prop['label'], $ours ? 'ours' : 'owner', $list );
 				$r['grp'] = $ours ? 'ours' : 'owners';
@@ -655,6 +678,9 @@ class AJCore_Insurance_API {
 		$b = self::body( $req );
 		if ( ! empty( $b['all'] ) ) {
 			return self::reply( AJCore_Insurance_Mail::find_all( ! empty( $b['again'] ) ) );
+		}
+		if ( ! empty( $b['address'] ) ) {
+			return self::reply( AJCore_Insurance_Mail::find_address( (string) $b['address'] ) );
 		}
 		$no = (string) ( $b['policy_no'] ?? '' );
 		if ( ! empty( $b['policy_id'] ) ) {

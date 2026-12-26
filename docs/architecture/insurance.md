@@ -206,3 +206,12 @@ Find by policy # + terms (user, 2026-12-25; built, untested):
     on file by id or policy # + end date, New term next to the same policy #, New policy with the property matched by address,
     Same, Error), untick to skip, then Import. Rows with no Rentec match start unticked. Blank cells never erase. Auto-Owners
     portal text → CSV: `autoowners-policies.csv` in the workspace root (94 policies; no premium in the source).
+11. [x] Find policy per row (user, 2026-12-25): rows that are missing, expired or have no premium get "Find policy". Optional
+    policy # (saved on the row) → `find-mail` by that # (blank: `address` = street number + first street word,
+    `AJCore_Insurance_Mail::find_address`); `find-mail` now returns `ids` → the unread hits are read with AI (the read job) →
+    proposals for this row (same policy id / policy # / property / party) that are ready or can_file are filed one by one.
+    The rest stays in Inbox. Untested.
+12. [x] Board look (user, 2026-12-25): bigger tiles (3 a row); Settings is "⚙ Insurance settings" on the right of the tabs.
+13. [ ] Other policies: company policies (auto, umbrella, business) are imported with no property → "Company policies" tile.
+    The Personal Auto (56-638868-00) is still to import (tick it in the preview).
+14. [ ] Street # + unit matching for import ("127 Orchard Trace Ln Apt 7" ↔ "127-7 Orchard Trace Ln").
