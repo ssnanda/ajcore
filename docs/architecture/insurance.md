@@ -214,4 +214,6 @@ Find by policy # + terms (user, 2026-12-25; built, untested):
 12. [x] Board look (user, 2026-12-25): bigger tiles (3 a row); Settings is "⚙ Insurance settings" on the right of the tabs.
 13. [ ] Other policies: company policies (auto, umbrella, business) are imported with no property → "Company policies" tile.
     The Personal Auto (56-638868-00) is still to import (tick it in the preview).
-14. [ ] Street # + unit matching for import ("127 Orchard Trace Ln Apt 7" ↔ "127-7 Orchard Trace Ln").
+14. [x] Street # + unit matching for import (2026-12-25): last address fallback in `AJCore_Insurance_Transfer::place()` is
+    `canon()` = street number | unit | street name without suffix words ("127 Orchard Trace Ln Apt 7" = "127-7 Orchard Trace Ln",
+    "5615 Seths Dr" = "5615 Seths."), only when one Rentec property has it. Untested on the site.

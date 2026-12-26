@@ -149,6 +149,27 @@ class AJCore_Insurance_Transfer {
 		return self::norm( preg_split( '/,| · /', (string) $label )[0] ?? '' );
 	}
 
+	/**
+	 * Street number, unit and street name, without suffix words: "127 Orchard Trace Ln Apt 7", "127-7 Orchard Trace Ln" and
+	 * "127 Orchard Trace Lane #7" all give "127|7|orchard trace". '' = no street number.
+	 */
+	private static function canon( $label ) {
+		$s = strtolower( trim( preg_split( '/,| · /', (string) $label )[0] ?? '' ) );
+		if ( ! preg_match( '/^(\d+)(?:-([a-z0-9]+))?\s+(.+)$/', $s, $m ) ) {
+			return '';
+		}
+		$unit = (string) $m[2];
+		$rest = $m[3];
+		if ( preg_match( '/\s*(?:\b(?:apt|apartment|unit|suite|ste|bldg)\b\.?\s*#?|#)\s*([a-z0-9]+)\s*$/', $rest, $u ) ) {
+			$unit = '' !== $unit ? $unit : $u[1];
+			$rest = substr( $rest, 0, -strlen( $u[0] ) );
+		}
+		$words = array_filter( explode( ' ', self::norm( $rest ) ), static function ( $w ) {
+			return ! in_array( $w, array( 'dr', 'ln', 'rd', 'ct', 'st', 'ave', 'pkwy', 'pl', 'way', 'blvd', 'cir', 'trl', 'ter', 'hwy', 'loop', 'n', 's', 'e', 'w' ), true );
+		} );
+		return $m[1] . '|' . ltrim( $unit, '0' ) . '|' . implode( ' ', $words );
+	}
+
 	/** Where a new policy goes: grp, party_key, party_name, property_key, property_label, matched (tenant | property | ''). */
 	private static function place( array $c ) {
 		$ix   = AJCore_Insurance_Mail::index();
@@ -179,6 +200,12 @@ class AJCore_Insurance_Transfer {
 					$same = array_values( array_filter( AJCore_Insurance_Store::parties()['properties'], static function ( $b ) use ( $want ) {
 						$st = self::street( $b['label'] );
 						return '' !== $st && 0 === strpos( $want . ' ', $st . ' ' );
+					} ) );
+				}
+				if ( ! $same ) { // street number, unit and name alike: "127 Orchard Trace Ln Apt 7" = "127-7 Orchard Trace Ln"
+					$key  = self::canon( $c['property'] );
+					$same = '' === $key ? array() : array_values( array_filter( AJCore_Insurance_Store::parties()['properties'], static function ( $b ) use ( $key ) {
+						return self::canon( $b['label'] ) === $key;
 					} ) );
 				}
 				$bld  = 1 === count( $same ) ? $same[0] : null;
