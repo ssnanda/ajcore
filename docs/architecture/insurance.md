@@ -201,3 +201,8 @@ Find by policy # + terms (user, 2026-12-25; built, untested):
 9. [x] Insurance agent login (user, 2026-12-25): Settings → Staff → add the person, Sections → None, Insurance → Edit. Such a
    login starts on /insurance (no Dashboard sections), gets no Live Chat socket (ws-token refuses without Live Chat access),
    no Stripe Sync, no global search, and no Insurance → Settings tab. Rentec's own file link in the Inbox needs Rentec access.
+10. [x] Import / export (user, 2026-12-25): Import / Export on the boards. Export = every policy, one row per term (CSV, the
+    import's columns + status). Import (`AJCore_Insurance_Transfer`, `POST /ops/insurance/import`): preview per row (Update a term
+    on file by id or policy # + end date, New term next to the same policy #, New policy with the property matched by address,
+    Same, Error), untick to skip, then Import. Rows with no Rentec match start unticked. Blank cells never erase. Auto-Owners
+    portal text → CSV: `autoowners-policies.csv` in the workspace root (94 policies; no premium in the source).
