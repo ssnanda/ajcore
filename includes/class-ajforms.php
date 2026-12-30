@@ -9877,6 +9877,22 @@ class AJForms {
 			wp_send_json_error( __( 'Stripe is not connected.', 'ajforms' ), 400 );
 		}
 
+		// Paying exactly one Stripe invoice: send the customer to that invoice's own payment page. A
+		// separate Checkout Session would take the money but leave the invoice open in Stripe.
+		$entry_invoice_ids = array_values( array_unique( array_map( 'strval', wp_list_pluck( $entries, 'invoice_id' ) ) ) );
+		if ( $should_reconcile_ledgers && 1 === count( $entry_invoice_ids ) && 0 === strpos( $entry_invoice_ids[0], 'in_' ) ) {
+			$invoice = $this->stripe_api_request( 'invoices/' . rawurlencode( $entry_invoice_ids[0] ), $stripe_settings['secret_key'], array(), 'GET' );
+			if ( ! is_wp_error( $invoice ) && ! empty( $invoice['status'] ) ) {
+				if ( in_array( $invoice['status'], array( 'paid', 'void' ), true ) ) {
+					wp_send_json_error( __( 'This invoice is no longer open. Please refresh the page.', 'ajforms' ), 409 );
+				}
+				if ( 'open' === $invoice['status'] && ! empty( $invoice['hosted_invoice_url'] )
+					&& (int) ( $invoice['amount_remaining'] ?? 0 ) === (int) $this->convert_amount_to_minor_units( $open_entries_total, $currency ) ) {
+					wp_send_json_success( array( 'url' => esc_url_raw( (string) $invoice['hosted_invoice_url'] ) ) );
+				}
+			}
+		}
+
 		$current_url = isset( $_POST['current_url'] ) ? esc_url_raw( wp_unslash( $_POST['current_url'] ) ) : $this->get_customer_portal_url();
 		$success_url = add_query_arg( 'ajcore_balance_payment', 'success', $current_url );
 		$cancel_url  = add_query_arg( 'ajcore_balance_payment', 'cancelled', $current_url );
@@ -9947,7 +9963,7 @@ class AJForms {
 
 		$checkout_session_id = ! empty( $response['id'] ) ? sanitize_text_field( (string) $response['id'] ) : '';
 		if ( $checkout_session_id && $should_reconcile_ledgers ) {
-			global $wpdb;
+			$wpdb = $this->get_pdb();
 			foreach ( $entries as $entry ) {
 				$metadata = $this->decode_portal_json( isset( $entry->metadata ) ? $entry->metadata : '' );
 				$metadata['payment_checkout_session_id'] = $checkout_session_id;

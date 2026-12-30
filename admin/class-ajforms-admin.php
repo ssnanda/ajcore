@@ -3104,8 +3104,120 @@ class AJForms_Admin {
 		$this->cleanup_unpaid_portal_checkout_sessions( $stripe_customer_id );
 	}
 
+	/**
+	 * Close the open Stripe invoice(s) a paid one-time checkout was for. Checkout creates its own
+	 * payment, so without this the invoice stays open and the customer can be asked to pay twice.
+	 *
+	 * Portal balance payments name their ledger rows, which name the invoices. Shop purchases have no
+	 * such link: they count only when exactly one open invoice has the same items and total.
+	 * Webhook only, so past checkouts are never applied retroactively.
+	 */
+	private function apply_checkout_payment_to_open_invoices( $session, $secret_key ) {
+		$customer_id       = $this->get_scalar_stripe_id( $session['customer'] ?? '', 'cus_' );
+		$payment_intent_id = $this->get_scalar_stripe_id( $session['payment_intent'] ?? '', 'pi_' );
+		$paid_total        = (int) ( $session['amount_total'] ?? 0 );
+		$currency          = strtolower( sanitize_key( (string) ( $session['currency'] ?? 'usd' ) ) );
+		if ( 'payment' !== ( $session['mode'] ?? '' ) || 'paid' !== ( $session['payment_status'] ?? '' )
+			|| '' === $customer_id || '' === $payment_intent_id || $paid_total <= 0 || ! empty( $session['invoice'] ) ) {
+			return 0;
+		}
+
+		$source   = $this->get_checkout_session_metadata_value( $session, 'source' );
+		$invoices = array(); // invoice ID => minor units of this payment that belong to it
+
+		if ( 'ajcore_portal_balance_payment' === $source ) {
+			$ledger_ids = array_values( array_filter( array_map( 'absint', explode( ',', $this->get_checkout_session_metadata_value( $session, 'ledger_ids' ) ) ) ) );
+			if ( empty( $ledger_ids ) ) {
+				return 0;
+			}
+			$pdb  = $this->get_pdb();
+			$rows = $pdb->get_results(
+				$pdb->prepare(
+					"SELECT invoice_id, amount FROM {$this->get_portal_ledger_table()} WHERE stripe_customer_id = %s AND invoice_id LIKE %s AND id IN (" . implode( ',', array_fill( 0, count( $ledger_ids ), '%d' ) ) . ')',
+					array_merge( array( $customer_id, 'in\\_%' ), $ledger_ids )
+				)
+			);
+			foreach ( (array) $rows as $row ) {
+				$invoices[ $row->invoice_id ] = ( $invoices[ $row->invoice_id ] ?? 0 ) + $this->stripe_decimal_to_minor_units( (float) $row->amount, $currency );
+			}
+		} elseif ( in_array( $source, array( 'ajcore_products_cart', 'ajcore_products', 'ajcore_portal_add_service' ), true ) ) {
+			$item_names = static function ( $lines ) {
+				$names = array();
+				foreach ( (array) $lines as $line ) {
+					$names[] = strtolower( trim( (string) ( $line['description'] ?? '' ) ) );
+				}
+				sort( $names );
+				return $names;
+			};
+			$bought = $item_names( $session['line_items']['data'] ?? array() );
+			if ( empty( $bought ) || in_array( '', $bought, true ) ) {
+				return 0;
+			}
+			$open_invoices = $this->stripe_api_get_all( 'invoices', $secret_key, array( 'customer' => $customer_id, 'status' => 'open' ) );
+			if ( is_wp_error( $open_invoices ) ) {
+				$this->log_portal_event( 'checkout_invoice_apply_failed', array( 'severity' => 'error', 'source' => 'webhook', 'stripe_customer_id' => $customer_id, 'details' => array( 'checkout_session_id' => $session['id'] ?? '', 'error' => $open_invoices->get_error_message() ) ) );
+				return 0;
+			}
+			foreach ( $open_invoices as $invoice ) {
+				if ( '' === $this->get_invoice_subscription_id_from_raw_data( $invoice )
+					&& (int) ( $invoice['created'] ?? 0 ) <= (int) ( $session['created'] ?? 0 )
+					&& (int) ( $invoice['amount_remaining'] ?? 0 ) === $paid_total
+					&& $item_names( $invoice['lines']['data'] ?? array() ) === $bought ) {
+					$invoices[ $invoice['id'] ] = $paid_total;
+				}
+			}
+			if ( 1 !== count( $invoices ) ) {
+				return 0; // no match, or ambiguous: leave it to staff
+			}
+		}
+
+		$closed = 0;
+		foreach ( $invoices as $invoice_id => $amount ) {
+			$path    = 'invoices/' . rawurlencode( $invoice_id );
+			$invoice = $this->stripe_api_get( $path, $secret_key );
+			$method  = '';
+			$result  = $invoice;
+			if ( ! is_wp_error( $invoice ) ) {
+				$remaining = (int) ( $invoice['amount_remaining'] ?? 0 );
+				if ( 'open' !== ( $invoice['status'] ?? '' ) || $customer_id !== $this->get_scalar_stripe_id( $invoice['customer'] ?? '' )
+					|| $currency !== strtolower( (string) ( $invoice['currency'] ?? '' ) ) || $remaining <= 0 || $amount < $remaining ) {
+					continue;
+				}
+				// Attaching links invoice and payment, so they show as one row. It needs a one-to-one
+				// amount and a recent Stripe API version; otherwise mark the invoice paid separately.
+				if ( 1 === count( $invoices ) && $paid_total === $remaining ) {
+					$method = 'attached';
+					$result = $this->stripe_api_request( $path . '/attach_payment', $secret_key, array( 'payment_intent' => $payment_intent_id ) );
+				}
+				if ( '' === $method || is_wp_error( $result ) ) {
+					$method = 'paid_out_of_band';
+					$result = $this->stripe_api_request( $path . '/pay', $secret_key, array( 'paid_out_of_band' => 'true' ) );
+				}
+			}
+			$failed = is_wp_error( $result );
+			$closed += $failed ? 0 : 1;
+			$this->log_portal_event(
+				$failed ? 'checkout_invoice_apply_failed' : 'checkout_invoice_applied',
+				array(
+					'severity'           => $failed ? 'error' : 'info',
+					'source'             => 'webhook',
+					'stripe_customer_id' => $customer_id,
+					'details'            => array(
+						'checkout_session_id' => $session['id'] ?? '',
+						'payment_intent_id'   => $payment_intent_id,
+						'invoice_id'          => $invoice_id,
+						'method'              => $method,
+						'error'               => $failed ? $result->get_error_message() : '',
+					),
+				)
+			);
+		}
+
+		return $closed;
+	}
+
 	private function reconcile_portal_balance_payment_session( $session, $customer_id, $payment_intent_id = '' ) {
-		global $wpdb;
+		$wpdb = $this->get_pdb();
 
 		if ( empty( $session['metadata']['ledger_ids'] ) ) {
 			return 0;
@@ -5779,6 +5891,8 @@ class AJForms_Admin {
 				status_header( 500 );
 				wp_send_json_error( array( 'message' => $upgrade_result->get_error_message() ) );
 			}
+			// Before the sync below, so the sync stores the invoice as paid.
+			$this->apply_checkout_payment_to_open_invoices( $object, $secret_key );
 		}
 
 		$run_key = wp_generate_uuid4();

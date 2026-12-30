@@ -2318,6 +2318,30 @@ class AJCore_REST_API {
 			}
 		}
 
+		// Checkout charges carry no description ("Charge ch_…"); what was bought is on the session.
+		$session_names = array();
+		$unnamed_pis   = array();
+		foreach ( $transactions as $tx ) {
+			if ( ! empty( $tx['payment_intent_id'] ) && preg_match( '/^charge (ch_|py_)/i', (string) ( $tx['description'] ?? '' ) ) ) {
+				$unnamed_pis[ (string) $tx['payment_intent_id'] ] = true;
+			}
+		}
+		if ( ! empty( $unnamed_pis ) ) {
+			$pdb          = $this->get_portal_db();
+			$table        = $this->portal_table( 'aj_portal_stripe_transactions' );
+			$placeholders = implode( ',', array_fill( 0, count( $unnamed_pis ), '%s' ) );
+			$session_rows = (array) $pdb->get_results(
+				$pdb->prepare( "SELECT payment_intent_id, raw_data FROM `{$table}` WHERE object_type = 'checkout_session' AND payment_intent_id IN ({$placeholders})", array_keys( $unnamed_pis ) ),
+				ARRAY_A
+			);
+			foreach ( $session_rows as $row ) {
+				$session_raw = json_decode( (string) $row['raw_data'], true );
+				if ( ! empty( $session_raw['line_items']['data'] ) ) {
+					$session_names[ (string) $row['payment_intent_id'] ] = $this->service_name_from_lines( $session_raw['line_items']['data'] );
+				}
+			}
+		}
+
 		foreach ( $transactions as &$tx ) {
 			// select_rows()/select_by_customer() may have already JSON-decoded raw_data.
 			$raw = isset( $tx['raw_data'] ) ? $tx['raw_data'] : null;
@@ -2399,6 +2423,8 @@ class AJCore_REST_API {
 				$tx['service_name'] = $this->service_name_from_lines( $raw['lines']['data'] );
 			} elseif ( 'checkout_session' === $type && ! empty( $raw['line_items']['data'] ) ) {
 				$tx['service_name'] = $this->service_name_from_lines( $raw['line_items']['data'] );
+			} elseif ( 'charge' === $type && ! empty( $session_names[ (string) ( $tx['payment_intent_id'] ?? '' ) ] ) ) {
+				$tx['service_name'] = $session_names[ (string) $tx['payment_intent_id'] ];
 			}
 			if ( '' === $tx['service_name'] ) {
 				$desc    = trim( isset( $tx['description'] ) ? (string) $tx['description'] : '' );
