@@ -237,6 +237,9 @@ class AJCore_REST_API {
 					'service_start_date' => array( 'required' => false, 'sanitize_callback' => 'sanitize_text_field' ),
 					'service_end_date'  => array( 'required' => false, 'sanitize_callback' => 'sanitize_text_field' ),
 					'billing_start_date' => array( 'required' => false, 'sanitize_callback' => 'sanitize_text_field' ),
+					'discount_type'     => array( 'required' => false, 'sanitize_callback' => 'sanitize_key' ),
+					'discount_value'    => array( 'required' => false, 'sanitize_callback' => 'sanitize_text_field' ),
+					'discount_duration' => array( 'required' => false, 'sanitize_callback' => 'sanitize_key' ),
 				),
 			)
 		);
@@ -1931,6 +1934,9 @@ class AJCore_REST_API {
 				'service_end_date'  => sanitize_text_field( (string) $request->get_param( 'service_end_date' ) ),
 				'billing_start_date' => sanitize_text_field( (string) $request->get_param( 'billing_start_date' ) ),
 				'prorate_first_period' => ! empty( $request->get_param( 'prorate_first_period' ) ),
+				'discount_type'     => sanitize_key( (string) $request->get_param( 'discount_type' ) ),
+				'discount_value'    => (float) $request->get_param( 'discount_value' ),
+				'discount_duration' => sanitize_key( (string) $request->get_param( 'discount_duration' ) ),
 			)
 		);
 

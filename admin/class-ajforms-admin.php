@@ -10188,6 +10188,9 @@ class AJForms_Admin {
 		$service_end_date   = ! empty( $args['service_end_date'] ) ? sanitize_text_field( (string) $args['service_end_date'] ) : '';
 		$billing_start_date = ! empty( $args['billing_start_date'] ) ? sanitize_text_field( (string) $args['billing_start_date'] ) : '';
 		$prorate_first      = ! empty( $args['prorate_first_period'] );
+		$discount_type      = ! empty( $args['discount_type'] ) ? sanitize_key( (string) $args['discount_type'] ) : '';
+		$discount_value     = ! empty( $args['discount_value'] ) ? round( (float) $args['discount_value'], 2 ) : 0.0;
+		$discount_duration  = ! empty( $args['discount_duration'] ) && 'forever' === $args['discount_duration'] ? 'forever' : 'once';
 		$service_start_ts   = 0;
 		$service_end_ts     = 0;
 		$billing_start_ts   = 0;
@@ -10247,9 +10250,37 @@ class AJForms_Admin {
 			return new WP_Error( 'invalid_price', __( 'That recurring Stripe price is not available in the synced product cache.', 'ajforms' ) );
 		}
 
+		if ( '' !== $discount_type ) {
+			if ( ! in_array( $discount_type, array( 'percent', 'amount' ), true ) || $discount_value <= 0 ) {
+				return new WP_Error( 'invalid_discount', __( 'Enter a discount above zero.', 'ajforms' ) );
+			}
+			if ( 'percent' === $discount_type && $discount_value > 100 ) {
+				return new WP_Error( 'invalid_discount', __( 'The discount cannot be more than 100%.', 'ajforms' ) );
+			}
+			if ( 'amount' === $discount_type && $discount_value > (float) $product->price_amount * $quantity ) {
+				return new WP_Error( 'invalid_discount', __( 'The discount cannot be more than the subscription price.', 'ajforms' ) );
+			}
+			// Stripe uses up a "once" coupon on the first invoice it finalizes, so a $0 trial invoice or a
+			// small prorated invoice could take the discount meant for the first full bill.
+			if ( 'once' === $discount_duration && $billing_start_ts > 0 && $prorate_first ) {
+				return new WP_Error( 'discount_prorate_conflict', __( 'A first-invoice discount cannot be combined with Prorate. The small prorated invoice would use it up.', 'ajforms' ) );
+			}
+			if ( 'once' === $discount_duration && 0 === $billing_start_ts && $trial_days > 0 ) {
+				return new WP_Error( 'discount_trial_conflict', __( 'A first-invoice discount cannot be combined with Trial Days. Set Bill Starting instead.', 'ajforms' ) );
+			}
+		}
+
 		$secret_key = $this->get_stripe_secret_key_for_portal();
 		if ( '' === $secret_key ) {
 			return new WP_Error( 'stripe_not_configured', __( 'Stripe is not configured.', 'ajforms' ) );
+		}
+
+		$coupon_id = '';
+		if ( '' !== $discount_type ) {
+			$coupon_id = $this->get_or_create_subscription_coupon( $secret_key, $discount_type, $discount_value, $discount_duration, (string) $product->currency );
+			if ( is_wp_error( $coupon_id ) ) {
+				return $coupon_id;
+			}
 		}
 
 		$body = array(
@@ -10283,6 +10314,10 @@ class AJForms_Admin {
 			$body['trial_period_days'] = $trial_days;
 		}
 
+		if ( '' !== $coupon_id ) {
+			$body['discounts[0][coupon]'] = $coupon_id;
+		}
+
 		$subscription = $this->stripe_api_request( 'subscriptions', $secret_key, $body );
 		if ( is_wp_error( $subscription ) ) {
 			return $subscription;
@@ -10298,12 +10333,48 @@ class AJForms_Admin {
 			'success'         => true,
 			'subscription_id' => ! empty( $subscription['id'] ) ? sanitize_text_field( (string) $subscription['id'] ) : '',
 			'status'          => ! empty( $subscription['status'] ) ? sanitize_key( (string) $subscription['status'] ) : '',
+			// AJOps checks this to detect an AJCore version that ignores discounts.
+			'coupon_id'       => $coupon_id,
 		);
 		if ( is_wp_error( $customer_sync ) ) {
 			$result['warning'] = sprintf( __( 'The subscription was created, but the customer billing view could not refresh automatically: %s', 'ajforms' ), $customer_sync->get_error_message() );
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Coupon for a subscription discount. The ID is derived from the terms, so the same discount
+	 * reuses one Stripe coupon instead of adding a new one per customer.
+	 *
+	 * @return string|WP_Error Coupon ID.
+	 */
+	private function get_or_create_subscription_coupon( $secret_key, $type, $value, $duration, $currency ) {
+		$currency = '' !== $currency ? strtolower( sanitize_key( $currency ) ) : 'usd';
+		$suffix   = 'once' === $duration ? ' first invoice' : '';
+		$body     = array( 'duration' => $duration );
+
+		if ( 'percent' === $type ) {
+			$label               = rtrim( rtrim( number_format( $value, 2, '.', '' ), '0' ), '.' );
+			$coupon_id           = 'ajcore-' . str_replace( '.', '_', $label ) . 'pct-' . $duration;
+			$body['percent_off'] = $label;
+			$body['name']        = $label . '% off' . $suffix;
+		} else {
+			$minor              = $this->stripe_decimal_to_minor_units( $value, $currency );
+			$coupon_id          = 'ajcore-' . $minor . $currency . '-' . $duration;
+			$body['amount_off'] = $minor;
+			$body['currency']   = $currency;
+			$body['name']       = ( 'usd' === $currency ? '$' : strtoupper( $currency ) . ' ' ) . number_format( $value, 2 ) . ' off' . $suffix;
+		}
+		$body['id'] = $coupon_id;
+
+		$existing = $this->stripe_api_get( 'coupons/' . rawurlencode( $coupon_id ), $secret_key );
+		if ( ! is_wp_error( $existing ) && ! empty( $existing['id'] ) ) {
+			return $coupon_id;
+		}
+
+		$created = $this->stripe_api_request( 'coupons', $secret_key, $body );
+		return is_wp_error( $created ) ? $created : $coupon_id;
 	}
 
 	/**
@@ -15033,6 +15104,9 @@ class AJForms_Admin {
 					'service_end_date'  => isset( $_POST['subscription_service_end_mode'], $_POST['subscription_service_end_date'] ) && 'custom' === sanitize_key( wp_unslash( $_POST['subscription_service_end_mode'] ) ) ? sanitize_text_field( wp_unslash( $_POST['subscription_service_end_date'] ) ) : '',
 					'billing_start_date' => isset( $_POST['subscription_billing_start_date'] ) ? sanitize_text_field( wp_unslash( $_POST['subscription_billing_start_date'] ) ) : '',
 					'prorate_first_period' => ! empty( $_POST['subscription_prorate_first'] ),
+					'discount_type'     => isset( $_POST['subscription_discount_type'] ) ? sanitize_key( wp_unslash( $_POST['subscription_discount_type'] ) ) : '',
+					'discount_value'    => isset( $_POST['subscription_discount_value'] ) ? (float) sanitize_text_field( wp_unslash( $_POST['subscription_discount_value'] ) ) : 0,
+					'discount_duration' => isset( $_POST['subscription_discount_duration'] ) ? sanitize_key( wp_unslash( $_POST['subscription_discount_duration'] ) ) : 'once',
 				)
 			);
 
@@ -24792,6 +24866,7 @@ class AJForms_Admin {
 			.ajcore-subscription-form button[type="submit"]{justify-self:end;min-width:150px}
 			.ajcore-subscription-form[data-collection-method="charge_automatically"] .ajcore-subscription-due-days{display:none}
 			.ajcore-subscription-form[data-end-mode="forever"] .ajcore-subscription-end-date-custom{display:none}
+			.ajcore-subscription-form[data-discount-type=""] .ajcore-subscription-discount-field{display:none}
 			.ajcore-subscription-actions{min-width:320px}
 			.ajcore-subscription-actions details{margin:0 0 8px}
 			.ajcore-subscription-actions summary{cursor:pointer;font-weight:600}
@@ -25172,7 +25247,7 @@ class AJForms_Admin {
 					<p class="description"><?php esc_html_e( 'No active recurring Stripe prices are available. Sync products from Stripe first.', 'ajforms' ); ?></p>
 				<?php else : ?>
 					<div class="ajcore-local-modal" data-ajcore-local-modal="subscription" role="dialog" aria-modal="true" aria-labelledby="ajcore-subscription-title" hidden><div class="ajcore-local-modal-dialog"><div class="ajcore-local-modal-head"><h2 id="ajcore-subscription-title"><?php esc_html_e( 'Add Subscription', 'ajforms' ); ?></h2><button type="button" class="ajcore-local-modal-close" data-ajcore-close-local-modal aria-label="<?php esc_attr_e( 'Close', 'ajforms' ); ?>">&times;</button></div><div class="ajcore-local-modal-body">
-					<form method="post" class="ajcore-subscription-form" data-collection-method="send_invoice" data-end-mode="forever">
+					<form method="post" class="ajcore-subscription-form" data-collection-method="send_invoice" data-end-mode="forever" data-discount-type="">
 						<?php wp_nonce_field( 'ajcore_customer_subscription_' . $customer->stripe_customer_id, 'ajcore_customer_subscription_nonce' ); ?>
 						<input type="hidden" name="stripe_customer_id" value="<?php echo esc_attr( $customer->stripe_customer_id ); ?>">
 						<label>
@@ -25234,6 +25309,25 @@ class AJForms_Admin {
 							<?php esc_html_e( 'Trial Days', 'ajforms' ); ?>
 							<input type="number" name="subscription_trial_days" min="0" value="0">
 						</label>
+						<label>
+							<?php esc_html_e( 'Discount', 'ajforms' ); ?>
+							<select name="subscription_discount_type">
+								<option value="" selected><?php esc_html_e( 'None', 'ajforms' ); ?></option>
+								<option value="percent"><?php esc_html_e( '% off', 'ajforms' ); ?></option>
+								<option value="amount"><?php esc_html_e( '$ off', 'ajforms' ); ?></option>
+							</select>
+						</label>
+						<label class="ajcore-subscription-discount-field">
+							<?php esc_html_e( 'Discount value', 'ajforms' ); ?>
+							<input type="number" name="subscription_discount_value" min="0.01" step="0.01" required disabled>
+						</label>
+						<label class="ajcore-subscription-discount-field">
+							<?php esc_html_e( 'Applies to', 'ajforms' ); ?>
+							<select name="subscription_discount_duration">
+								<option value="once" selected><?php esc_html_e( 'First invoice only', 'ajforms' ); ?></option>
+								<option value="forever"><?php esc_html_e( 'Every invoice', 'ajforms' ); ?></option>
+							</select>
+						</label>
 						<p id="ajcore-subscription-billing-start-help" class="screen-reader-text"><?php esc_html_e( 'Use a future bill starting date when the customer already paid outside Stripe. This delays the first Stripe bill until that date.', 'ajforms' ); ?></p>
 						<div class="ajcore-local-modal-foot"><button type="button" class="button" data-ajcore-close-local-modal><?php esc_html_e( 'Cancel', 'ajforms' ); ?></button><button type="submit" class="button button-primary"><?php esc_html_e( 'Add Subscription', 'ajforms' ); ?></button></div>
 					</form>
@@ -25262,10 +25356,24 @@ class AJForms_Admin {
 									endDate.value = '';
 								}
 							};
+							var discountType = form.querySelector('select[name="subscription_discount_type"]');
+							var discountValue = form.querySelector('input[name="subscription_discount_value"]');
+							var syncDiscount = function() {
+								form.setAttribute('data-discount-type', discountType.value);
+								// Disabled while hidden, so "required" cannot block the form.
+								discountValue.disabled = !discountType.value;
+								if ('percent' === discountType.value) {
+									discountValue.max = '100';
+								} else {
+									discountValue.removeAttribute('max');
+								}
+							};
 							collection.addEventListener('change', syncDueDays);
 							endMode.addEventListener('change', syncEndDate);
+							discountType.addEventListener('change', syncDiscount);
 							syncDueDays();
 							syncEndDate();
+							syncDiscount();
 						});
 					})();
 					</script>
