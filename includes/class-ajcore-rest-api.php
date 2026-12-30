@@ -240,6 +240,7 @@ class AJCore_REST_API {
 					'discount_type'     => array( 'required' => false, 'sanitize_callback' => 'sanitize_key' ),
 					'discount_value'    => array( 'required' => false, 'sanitize_callback' => 'sanitize_text_field' ),
 					'discount_duration' => array( 'required' => false, 'sanitize_callback' => 'sanitize_key' ),
+					'coupon_id'         => array( 'required' => false, 'sanitize_callback' => 'sanitize_text_field' ),
 				),
 			)
 		);
@@ -642,6 +643,7 @@ class AJCore_REST_API {
 
 		return array(
 			'/ops/summary' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_summary', 'permission' => 'can_manage_ops_api' ),
+			'/ops/customers/coupons' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_coupons', 'permission' => 'can_manage_ops_api' ),
 			'/ops/customers' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_customers', 'permission' => 'can_manage_ops_api', 'args' => $read_args ),
 			'/ops/customers/(?P<stripe_customer_id>(?:cus_|local_)[A-Za-z0-9_\-]+)' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_customer', 'permission' => 'can_manage_ops_api' ),
 			'/ops/products' => array( 'methods' => WP_REST_Server::READABLE, 'callback' => 'get_ops_products', 'permission' => 'can_manage_ops_api', 'args' => $read_args ),
@@ -1912,6 +1914,17 @@ class AJCore_REST_API {
 		return rest_ensure_response( $result );
 	}
 
+	public function get_ops_coupons() {
+		if ( ! class_exists( 'AJForms_Admin' ) ) {
+			return new WP_Error( 'ajcore_admin_unavailable', __( 'AJCore admin services are unavailable.', 'ajforms' ), array( 'status' => 503 ) );
+		}
+		$coupons = ( new AJForms_Admin() )->api_get_ops_coupons();
+		if ( is_wp_error( $coupons ) ) {
+			return new WP_Error( $coupons->get_error_code(), $coupons->get_error_message(), array( 'status' => 400 ) );
+		}
+		return rest_ensure_response( array( 'coupons' => $coupons ) );
+	}
+
 	public function ops_create_customer_subscription( WP_REST_Request $request ) {
 		if ( ! class_exists( 'AJForms_Admin' ) ) {
 			return new WP_Error( 'ajcore_admin_unavailable', __( 'AJCore admin services are unavailable.', 'ajforms' ), array( 'status' => 503 ) );
@@ -1937,6 +1950,7 @@ class AJCore_REST_API {
 				'discount_type'     => sanitize_key( (string) $request->get_param( 'discount_type' ) ),
 				'discount_value'    => (float) $request->get_param( 'discount_value' ),
 				'discount_duration' => sanitize_key( (string) $request->get_param( 'discount_duration' ) ),
+				'coupon_id'         => sanitize_text_field( (string) $request->get_param( 'coupon_id' ) ),
 			)
 		);
 
