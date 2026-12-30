@@ -5482,6 +5482,7 @@ class AJForms_Admin {
 		$pending = 0;
 		$records = 0;
 		$errors  = array();
+		$folded  = false;
 		// A row still 'started' long after it began belongs to a process that was killed too hard
 		// for its shutdown handler to run (e.g. SIGKILL / OOM). Close it as failed so the run can
 		// finish and Sync History stops showing it as in progress.
@@ -5492,6 +5493,11 @@ class AJForms_Admin {
 				$row->status  = 'failed';
 				$row->message = __( 'Sync stopped before finishing (no progress for 30 minutes).', 'ajforms' );
 				$pdb->update( $table, array( 'status' => 'failed', 'message' => $row->message, 'finished_at' => current_time( 'mysql' ) ), array( 'id' => (int) $row->id, 'status' => 'started' ), array( '%s', '%s', '%s' ), array( '%d', '%s' ) );
+			}
+			// compact_portal_sync_history() folds a finished no-change run into ONE 'all' row under
+			// its run_key, so its row count drops below the job count. That row means the run is done.
+			if ( 'all' === $row->job_name ) {
+				$folded = true;
 			}
 			if ( 'started' === $row->status ) {
 				$pending++;
@@ -5507,7 +5513,7 @@ class AJForms_Admin {
 		$expected = (int) get_transient( 'ajcore_sync_run_jobs_' . md5( (string) $run_key ) );
 
 		return array(
-			'done'           => 0 === $pending && count( $rows ) >= $expected,
+			'done'           => 0 === $pending && ( $folded || count( $rows ) >= $expected ),
 			'started'        => true,
 			'records_synced' => $records,
 			'errors'         => $errors,
