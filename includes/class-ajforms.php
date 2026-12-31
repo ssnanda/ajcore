@@ -365,18 +365,16 @@ class AJForms {
 
 		$pending_invoices = 0;
 		if ( '' !== $stripe_customer_id ) {
-			$pending_invoices = (int) $pdb->get_var( $pdb->prepare(
-				"SELECT COUNT(*) FROM `{$pdb->prefix}aj_portal_ledger` WHERE stripe_customer_id = %s AND status IN ('open', 'pending', 'unpaid')",
-				$stripe_customer_id
-			) );
+			$pending_invoices = (int) $pdb->get_var(
+				"SELECT COUNT(*) FROM `{$pdb->prefix}aj_portal_ledger` WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") AND status IN ('open', 'pending', 'unpaid')"
+			);
 		}
 
 		$open_service_requests = 0;
 		if ( '' !== $stripe_customer_id ) {
-			$open_service_requests = (int) $pdb->get_var( $pdb->prepare(
-				"SELECT COUNT(*) FROM `{$pdb->prefix}aj_portal_service_requests` WHERE stripe_customer_id = %s AND request_type = 'support_request' AND status NOT IN ('closed', 'completed', 'resolved')",
-				$stripe_customer_id
-			) );
+			$open_service_requests = (int) $pdb->get_var(
+				"SELECT COUNT(*) FROM `{$pdb->prefix}aj_portal_service_requests` WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") AND request_type = 'support_request' AND status NOT IN ('closed', 'completed', 'resolved')"
+			);
 		}
 
 		$user = wp_get_current_user();
@@ -453,10 +451,7 @@ class AJForms {
 		$pdb   = $this->get_pdb();
 		$table = $this->get_portal_service_requests_table();
 		$rows  = $pdb->get_results(
-			$pdb->prepare(
-				"SELECT * FROM `{$table}` WHERE stripe_customer_id = %s AND request_type = 'support_request' ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 100",
-				$stripe_customer_id
-			)
+			"SELECT * FROM `{$table}` WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") AND request_type = 'support_request' ORDER BY updated_at DESC, created_at DESC, id DESC LIMIT 100"
 		);
 		return array( 'service_requests' => is_array( $rows ) ? $rows : array() );
 	}
@@ -3348,8 +3343,8 @@ class AJForms {
 
 		$open_statuses = array( 'pending_payment', 'awaiting_payment', 'paid', 'admin_review_required' );
 		$status_placeholders = implode( ',', array_fill( 0, count( $open_statuses ), '%s' ) );
-		$params = array_merge( array( $stripe_customer_id ), $open_statuses );
-		$where = "stripe_customer_id = %s AND status IN ({$status_placeholders})";
+		$params = $open_statuses;
+		$where = "stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") AND status IN ({$status_placeholders})";
 		if ( '' !== $price_id && '' !== $product_id ) {
 			$where .= ' AND (stripe_price_id = %s OR stripe_product_id = %s)';
 			$params[] = $price_id;
@@ -3680,22 +3675,16 @@ class AJForms {
 		}
 
 		$subscriptions = $pdb->get_results(
-			$pdb->prepare(
-				"SELECT * FROM {$this->get_portal_stripe_subscriptions_table()} WHERE stripe_customer_id = %s ORDER BY current_period_end ASC",
-				$stripe_customer_id
-			)
+			"SELECT * FROM {$this->get_portal_stripe_subscriptions_table()} WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") ORDER BY current_period_end ASC"
 		);
 		$snapshots = $pdb->get_results(
-			$pdb->prepare(
-				"SELECT * FROM {$this->get_portal_service_snapshots_table()} WHERE stripe_customer_id = %s ORDER BY service_period_end DESC, updated_at DESC, id DESC LIMIT 100",
-				$stripe_customer_id
-			)
+			"SELECT * FROM {$this->get_portal_service_snapshots_table()} WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") ORDER BY service_period_end DESC, updated_at DESC, id DESC LIMIT 100"
 		);
 		$snapshots = $this->apply_portal_service_states_to_snapshots( $snapshots );
 		$ledger = $pdb->get_results(
 			$pdb->prepare(
-				"SELECT * FROM {$this->get_portal_ledger_table()} WHERE stripe_customer_id = %s AND source_type <> 'refund' AND " . $this->get_ignored_unpaid_checkout_sql_fragment() . " ORDER BY ledger_date ASC, id ASC LIMIT 100",
-				$stripe_customer_id
+				"SELECT * FROM {$this->get_portal_ledger_table()} WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") AND source_type <> 'refund' AND " . $this->get_ignored_unpaid_checkout_sql_fragment() . " AND %d = 1 ORDER BY ledger_date ASC, id ASC LIMIT 100",
+				1 // prepare() needs an argument, and must run: the fragment above holds %% escapes.
 			)
 		);
 		$active_subscription_ids = array();
@@ -3747,6 +3736,28 @@ class AJForms {
 			'upcoming'             => $upcoming,
 			'active_subscriptions' => $active_subscriptions,
 		);
+	}
+
+	/** One button per card: a merged customer's subscriptions can sit on several Stripe customers. */
+	private function render_portal_payment_method_buttons( $label, $context ) {
+		$services = array();
+		foreach ( (array) $context['active_subscriptions'] as $subscription ) {
+			$services[ (string) $subscription->stripe_customer_id ][] = $this->get_subscription_service_name( $subscription );
+		}
+		if ( count( $services ) < 2 ) {
+			$only     = key( $services );
+			$services = array( null === $only ? '' : (string) $only => array() );
+		}
+		$html = '';
+		foreach ( $services as $account => $names ) {
+			$html .= sprintf(
+				'<button type="button" class="button aj-portal-billing-portal-button" data-nonce="%s" data-account="%s">%s</button>',
+				esc_attr( wp_create_nonce( 'ajcore_stripe_customer_portal' ) ),
+				esc_attr( $account ),
+				esc_html( $names ? $label . ': ' . implode( ', ', array_unique( $names ) ) : $label )
+			);
+		}
+		return $html;
 	}
 
 	private function get_snapshot_service_name( $snapshot ) {
@@ -4506,10 +4517,7 @@ class AJForms {
 
 		$pdb  = $this->get_pdb();
 		$rows = $pdb->get_results(
-			$pdb->prepare(
-				"SELECT id, stripe_object_id, object_type, stripe_customer_id, description, amount, currency, status, transaction_date, invoice_id, payment_intent_id, charge_id, raw_data FROM {$pdb->prefix}aj_portal_stripe_transactions WHERE stripe_customer_id = %s",
-				$stripe_customer_id
-			),
+			"SELECT id, stripe_object_id, object_type, stripe_customer_id, description, amount, currency, status, transaction_date, invoice_id, payment_intent_id, charge_id, raw_data FROM {$pdb->prefix}aj_portal_stripe_transactions WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ")",
 			ARRAY_A
 		);
 		if ( empty( $rows ) ) {
@@ -4959,8 +4967,8 @@ class AJForms {
 
 		$statuses = $this->get_portal_open_ledger_statuses();
 		$status_placeholders = implode( ',', array_fill( 0, count( $statuses ), '%s' ) );
-		$params = array_merge( array( $stripe_customer_id ), $statuses );
-		$where = "l.stripe_customer_id = %s AND l.amount > 0 AND l.status IN ({$status_placeholders}) AND " . $this->get_ignored_unpaid_checkout_sql_fragment( 'l' ) . "
+		$params = $statuses;
+		$where = "l.stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ") AND l.amount > 0 AND l.status IN ({$status_placeholders}) AND " . $this->get_ignored_unpaid_checkout_sql_fragment( 'l' ) . "
 			AND NOT EXISTS (
 				SELECT 1 FROM {$this->get_portal_ledger_table()} parent_invoice
 				WHERE parent_invoice.source_type = 'invoice'
@@ -5103,7 +5111,7 @@ class AJForms {
 					<strong><?php esc_html_e( 'Payment Methods & AutoPay', 'ajforms' ); ?></strong>
 					<p style="margin:3px 0 0;color:#64748b;font-size:13px;line-height:1.45;"><?php esc_html_e( 'Add or update the card Stripe charges for recurring subscriptions.', 'ajforms' ); ?></p>
 				</div>
-				<button type="button" class="button aj-portal-billing-portal-button" data-nonce="<?php echo esc_attr( wp_create_nonce( 'ajcore_stripe_customer_portal' ) ); ?>"><?php esc_html_e( 'Manage Payment Methods / AutoPay', 'ajforms' ); ?></button>
+				<?php echo $this->render_portal_payment_method_buttons( __( 'Manage Payment Methods / AutoPay', 'ajforms' ), $context ); // phpcs:ignore WordPress.Security.EscapeOutput ?>
 			</div>
 			</div>
 
@@ -5677,7 +5685,7 @@ class AJForms {
 			<div class="aj-portal-quick-actions">
 				<a class="button" href="<?php echo esc_url( $file_library_url ); ?>"><?php esc_html_e( 'Upload Document', 'ajforms' ); ?></a>
 				<a class="button" href="<?php echo esc_url( $billing_url ); ?>"><?php esc_html_e( 'View Billing', 'ajforms' ); ?></a>
-				<button type="button" class="button aj-portal-billing-portal-button" data-nonce="<?php echo esc_attr( wp_create_nonce( 'ajcore_stripe_customer_portal' ) ); ?>"><?php esc_html_e( 'Payment Methods / AutoPay', 'ajforms' ); ?></button>
+				<?php echo $this->render_portal_payment_method_buttons( __( 'Payment Methods / AutoPay', 'ajforms' ), $context ); // phpcs:ignore WordPress.Security.EscapeOutput ?>
 				<a class="button" href="<?php echo esc_url( $services_url ); ?>"><?php esc_html_e( 'Add Services', 'ajforms' ); ?></a>
 				<a class="button" href="<?php echo esc_url( $email_us_url ); ?>"><?php esc_html_e( 'Email Us', 'ajforms' ); ?></a>
 				<?php if ( '' !== $text_url ) : ?><a class="button" href="<?php echo esc_url( $text_url ); ?>"><?php esc_html_e( 'Text Us', 'ajforms' ); ?></a><?php endif; ?>
@@ -7322,6 +7330,7 @@ class AJForms {
 						const billingData = new FormData();
 						billingData.append('action', 'ajcore_stripe_customer_portal');
 						billingData.append('nonce', billingPortalButton.dataset.nonce || '');
+						billingData.append('account', billingPortalButton.dataset.account || '');
 						fetch('<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>', {
 							method: 'POST',
 							credentials: 'same-origin',
@@ -9976,7 +9985,7 @@ class AJForms {
 						'status'   => 'pending_payment',
 						'metadata' => wp_json_encode( $metadata ),
 					),
-					array( 'id' => absint( $entry->id ), 'stripe_customer_id' => $stripe_customer_id ),
+					array( 'id' => absint( $entry->id ), 'stripe_customer_id' => (string) $entry->stripe_customer_id ),
 					array( '%s', '%s' ),
 					array( '%d', '%s' )
 				);
@@ -17287,6 +17296,12 @@ class AJForms {
 		$secret_key      = ! empty( $stripe_settings['secret_key'] ) ? $stripe_settings['secret_key'] : '';
 		if ( ! $secret_key ) {
 			wp_send_json_error( array( 'message' => __( 'Payment gateway is not configured.', 'ajforms' ) ) );
+		}
+
+		// A merged customer has one card per Stripe customer; only their own IDs are accepted.
+		$account = isset( $_POST['account'] ) ? sanitize_text_field( wp_unslash( $_POST['account'] ) ) : '';
+		if ( '' !== $account && in_array( $account, AJCore_Customer_Merge::ids( $stripe_customer_id ), true ) ) {
+			$stripe_customer_id = $account;
 		}
 
 		$return_url = $this->get_customer_portal_url();

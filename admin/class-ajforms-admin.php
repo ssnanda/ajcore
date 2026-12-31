@@ -3133,8 +3133,8 @@ class AJForms_Admin {
 			$pdb  = $this->get_pdb();
 			$rows = $pdb->get_results(
 				$pdb->prepare(
-					"SELECT invoice_id, amount FROM {$this->get_portal_ledger_table()} WHERE stripe_customer_id = %s AND invoice_id LIKE %s AND id IN (" . implode( ',', array_fill( 0, count( $ledger_ids ), '%d' ) ) . ')',
-					array_merge( array( $customer_id, 'in\\_%' ), $ledger_ids )
+					"SELECT invoice_id, amount FROM {$this->get_portal_ledger_table()} WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $customer_id ) . ") AND invoice_id LIKE %s AND id IN (" . implode( ',', array_fill( 0, count( $ledger_ids ), '%d' ) ) . ')',
+					array_merge( array( 'in\\_%' ), $ledger_ids )
 				)
 			);
 			foreach ( (array) $rows as $row ) {
@@ -3178,14 +3178,15 @@ class AJForms_Admin {
 			$method  = '';
 			$result  = $invoice;
 			if ( ! is_wp_error( $invoice ) ) {
-				$remaining = (int) ( $invoice['amount_remaining'] ?? 0 );
-				if ( 'open' !== ( $invoice['status'] ?? '' ) || $customer_id !== $this->get_scalar_stripe_id( $invoice['customer'] ?? '' )
+				$remaining        = (int) ( $invoice['amount_remaining'] ?? 0 );
+				$invoice_customer = $this->get_scalar_stripe_id( $invoice['customer'] ?? '' );
+				if ( 'open' !== ( $invoice['status'] ?? '' ) || ! in_array( $invoice_customer, AJCore_Customer_Merge::ids( $customer_id ), true )
 					|| $currency !== strtolower( (string) ( $invoice['currency'] ?? '' ) ) || $remaining <= 0 || $amount < $remaining ) {
 					continue;
 				}
 				// Attaching links invoice and payment, so they show as one row. It needs a one-to-one
-				// amount and a recent Stripe API version; otherwise mark the invoice paid separately.
-				if ( 1 === count( $invoices ) && $paid_total === $remaining ) {
+				// amount, the same Stripe customer and a recent API version; otherwise mark the invoice paid separately.
+				if ( $invoice_customer === $customer_id && 1 === count( $invoices ) && $paid_total === $remaining ) {
 					$method = 'attached';
 					$result = $this->stripe_api_request( $path . '/attach_payment', $secret_key, array( 'payment_intent' => $payment_intent_id ) );
 				}
@@ -3232,9 +3233,8 @@ class AJForms_Admin {
 		foreach ( $ledger_ids as $ledger_id ) {
 			$ledger_row = $wpdb->get_row(
 				$wpdb->prepare(
-					"SELECT id, metadata FROM {$this->get_portal_ledger_table()} WHERE id = %d AND stripe_customer_id = %s LIMIT 1",
-					$ledger_id,
-					$customer_id
+					"SELECT id, metadata FROM {$this->get_portal_ledger_table()} WHERE id = %d AND stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $customer_id ) . ') LIMIT 1',
+					$ledger_id
 				)
 			);
 			if ( ! $ledger_row ) {
@@ -10926,6 +10926,7 @@ class AJForms_Admin {
 		if ( ! $cached ) {
 			return new WP_Error( 'subscription_not_found', __( 'That subscription was not found for this customer.', 'ajforms' ) );
 		}
+		$stripe_customer_id = (string) $cached->stripe_customer_id; // may be a merged Stripe customer
 
 		if ( ! in_array( $collection_method, array( 'charge_automatically', 'send_invoice' ), true ) ) {
 			$collection_method = 'send_invoice';
@@ -11013,6 +11014,7 @@ class AJForms_Admin {
 		if ( ! $cached ) {
 			return new WP_Error( 'subscription_not_found', __( 'That subscription was not found for this customer.', 'ajforms' ) );
 		}
+		$stripe_customer_id = (string) $cached->stripe_customer_id; // may be a merged Stripe customer
 
 		$secret_key = $this->get_stripe_secret_key_for_portal();
 		if ( '' === $secret_key ) {
@@ -11058,8 +11060,7 @@ class AJForms_Admin {
 
 		return $pdb->get_row(
 			$pdb->prepare(
-				"SELECT * FROM {$table} WHERE stripe_customer_id = %s AND stripe_subscription_id = %s LIMIT 1",
-				sanitize_text_field( (string) $stripe_customer_id ),
+				"SELECT * FROM {$table} WHERE stripe_customer_id IN (" . AJCore_Customer_Merge::sql_ids( $stripe_customer_id ) . ') AND stripe_subscription_id = %s LIMIT 1',
 				sanitize_text_field( (string) $stripe_subscription_id )
 			)
 		);
@@ -13830,43 +13831,18 @@ class AJForms_Admin {
 					wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
 					exit;
 				}
-				$merge_table = $this->get_portal_customer_merges_table();
-				if ( $pdb->get_var( $pdb->prepare( 'SHOW TABLES LIKE %s', $merge_table ) ) !== $merge_table ) {
-					require_once AJFORMS_PLUGIN_DIR . 'includes/class-ajforms-activator.php';
-					AJForms_Activator::activate();
+				$merge = AJCore_Customer_Merge::merge( $selected_ids, $primary_id );
+				if ( is_wp_error( $merge ) ) {
+					$args['portal-error'] = rawurlencode( $merge->get_error_message() );
+					wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
+					exit;
 				}
-				$all_identity_ids = array();
-				foreach ( $selected_ids as $selected_id ) {
-					$all_identity_ids = array_merge( $all_identity_ids, $this->get_portal_customer_identity_ids( $selected_id ) );
-				}
-				$all_identity_ids = array_values( array_unique( array_filter( $all_identity_ids ) ) );
-				foreach ( $all_identity_ids as $identity_id ) {
-					$pdb->delete( $merge_table, array( 'merged_customer_id' => $identity_id ), array( '%s' ) );
-					if ( $identity_id === $primary_id ) {
-						continue;
-					}
-					$result = $pdb->replace(
-						$merge_table,
-						array(
-							'primary_customer_id' => $primary_id,
-							'merged_customer_id'  => $identity_id,
-							'created_by'           => get_current_user_id(),
-							'created_at'           => current_time( 'mysql' ),
-						),
-						array( '%s', '%s', '%d', '%s' )
-					);
-					if ( false === $result ) {
-						$errors[] = sprintf( __( 'Could not merge Stripe customer %s.', 'ajforms' ), $identity_id );
-					} else {
-						$updated++;
-					}
-				}
+				$all_identity_ids = $merge['customer_ids'];
 				$this->log_portal_event( 'portal_customers_merged', array( 'source' => 'portal_users', 'stripe_customer_id' => $primary_id, 'details' => array( 'primary_customer_id' => $primary_id, 'customer_ids' => $all_identity_ids ) ) );
-				if ( ! empty( $errors ) ) {
-					$args['portal-error'] = rawurlencode( implode( ' ', array_unique( $errors ) ) );
-				} else {
-					$args['portal-customers-merged'] = count( $all_identity_ids ) - 1;
-					$args['stripe_customer_id']      = $primary_id;
+				$args['portal-customers-merged'] = count( $all_identity_ids ) - 1;
+				$args['stripe_customer_id']      = $primary_id;
+				if ( $merge['kept'] ) {
+					$args['portal-error'] = rawurlencode( 'Merged. Both customers had their own: ' . implode( ', ', $merge['kept'] ) . '. The primary\'s is shown.' );
 				}
 				wp_safe_redirect( add_query_arg( $args, admin_url( 'admin.php' ) ) );
 				exit;
@@ -14004,7 +13980,7 @@ class AJForms_Admin {
 			$primary_id = sanitize_text_field( wp_unslash( $_POST['primary_customer_id'] ) );
 			$merged_id  = sanitize_text_field( wp_unslash( $_POST['merged_customer_id'] ) );
 			check_admin_referer( 'ajcore_customer_unmerge_' . $primary_id . '_' . $merged_id, 'ajcore_customer_unmerge_nonce' );
-			$this->get_pdb()->delete( $this->get_portal_customer_merges_table(), array( 'primary_customer_id' => $primary_id, 'merged_customer_id' => $merged_id ), array( '%s', '%s' ) );
+			AJCore_Customer_Merge::unmerge( $primary_id, $merged_id );
 			$this->log_portal_event( 'portal_customer_unmerged', array( 'source' => 'customer_detail', 'stripe_customer_id' => $primary_id, 'details' => array( 'primary_customer_id' => $primary_id, 'merged_customer_id' => $merged_id ) ) );
 			wp_safe_redirect( add_query_arg( array( 'page' => 'ajforms-client-portal', 'tab' => 'customer', 'stripe_customer_id' => $primary_id, 'portal-customer-unmerged' => 1 ), admin_url( 'admin.php' ) ) );
 			exit;
@@ -17323,20 +17299,7 @@ class AJForms_Admin {
 	}
 
 	private function get_portal_customer_identity_ids( $stripe_customer_id ) {
-		$pdb                = $this->get_pdb();
-		$stripe_customer_id = sanitize_text_field( (string) $stripe_customer_id );
-		$table              = $this->get_portal_customer_merges_table();
-		if ( '' === $stripe_customer_id || $pdb->get_var( $pdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) !== $table ) {
-			return '' === $stripe_customer_id ? array() : array( $stripe_customer_id );
-		}
-
-		$primary = (string) $pdb->get_var( $pdb->prepare( "SELECT primary_customer_id FROM {$table} WHERE merged_customer_id = %s LIMIT 1", $stripe_customer_id ) );
-		if ( '' !== $primary ) {
-			$stripe_customer_id = $primary;
-		}
-		$merged = (array) $pdb->get_col( $pdb->prepare( "SELECT merged_customer_id FROM {$table} WHERE primary_customer_id = %s ORDER BY id ASC", $stripe_customer_id ) );
-
-		return array_values( array_unique( array_merge( array( $stripe_customer_id ), array_map( 'sanitize_text_field', $merged ) ) ) );
+		return AJCore_Customer_Merge::ids( $stripe_customer_id );
 	}
 
 	private function prepare_portal_customer_identity_condition( $column, $customer_ids, &$params ) {

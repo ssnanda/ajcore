@@ -6827,22 +6827,7 @@ class AJCore_REST_API {
 	}
 
 	private function get_ops_customer_identity_ids( $stripe_customer_id ) {
-		$stripe_customer_id = sanitize_text_field( (string) $stripe_customer_id );
-		$primary_id         = $stripe_customer_id;
-		$merges             = $this->get_ops_customer_merge_rows();
-		foreach ( $merges as $merge ) {
-			if ( (string) $merge['merged_customer_id'] === $stripe_customer_id ) {
-				$primary_id = (string) $merge['primary_customer_id'];
-				break;
-			}
-		}
-		$ids = array( $primary_id );
-		foreach ( $merges as $merge ) {
-			if ( (string) $merge['primary_customer_id'] === $primary_id ) {
-				$ids[] = (string) $merge['merged_customer_id'];
-			}
-		}
-		return array_values( array_unique( array_filter( $ids ) ) );
+		return AJCore_Customer_Merge::ids( $stripe_customer_id );
 	}
 
 	private function select_by_customers( $suffix, $columns, $customer_ids, $order_by = 'id DESC' ) {
@@ -6862,20 +6847,9 @@ class AJCore_REST_API {
 		return is_array( $rows ) ? array_map( array( $this, 'decode_known_json_fields' ), $rows ) : array();
 	}
 
+	/** Rows of the customer, including those of Stripe customers merged into it. */
 	private function get_customer_rows( $suffix, $columns, $stripe_customer_id, $order_by = 'id DESC' ) {
-		$pdb = $this->get_portal_db();
-		$table = $this->portal_table( $suffix );
-		$stripe_customer_id = sanitize_text_field( (string) $stripe_customer_id );
-		if ( '' === $stripe_customer_id || ! $this->table_exists( $pdb, $table ) ) {
-			return array();
-		}
-		$columns = $this->existing_columns( $pdb, $table, $columns );
-		$available = $this->table_columns( $pdb, $table );
-		if ( empty( $columns ) || ! in_array( 'stripe_customer_id', $available, true ) ) {
-			return array();
-		}
-		$rows = $pdb->get_results( $pdb->prepare( 'SELECT `' . implode( '`,`', $columns ) . "` FROM `{$table}` WHERE stripe_customer_id = %s ORDER BY {$order_by} LIMIT 100", $stripe_customer_id ), ARRAY_A );
-		return is_array( $rows ) ? array_map( array( $this, 'decode_known_json_fields' ), $rows ) : array();
+		return $this->select_by_customers( $suffix, $columns, AJCore_Customer_Merge::ids( $stripe_customer_id ), $order_by );
 	}
 
 	private function decode_known_json_fields( $row ) {
@@ -7786,76 +7760,15 @@ class AJCore_REST_API {
 	}
 
 	public function ops_merge_customers( WP_REST_Request $request ) {
-		$pdb         = $this->get_portal_db();
-		$merge_table = $this->portal_table( 'aj_portal_customer_merges' );
-		$customer_table = $this->portal_table( 'aj_portal_stripe_customers' );
-		$primary_id  = sanitize_text_field( (string) $request->get_param( 'primary_customer_id' ) );
-		$requested   = (array) $request->get_param( 'customer_ids' );
-		$requested[] = $primary_id;
-		$requested   = array_values( array_unique( array_filter( array_map( 'sanitize_text_field', $requested ) ) ) );
-
-		if ( count( $requested ) < 2 || ! in_array( $primary_id, $requested, true ) ) {
-			return new WP_Error( 'ajcore_invalid_customer_merge', 'Choose at least two customers and one primary customer.', array( 'status' => 400 ) );
-		}
-		foreach ( $requested as $customer_id ) {
-			if ( 0 !== strpos( $customer_id, 'cus_' ) ) {
-				return new WP_Error( 'ajcore_invalid_customer_merge', 'Only Stripe customers can be merged.', array( 'status' => 400 ) );
-			}
-		}
-		if ( ! $this->table_exists( $pdb, $merge_table ) ) {
-			return new WP_Error( 'ajcore_customer_merge_unavailable', 'Customer merge storage is unavailable. Run the AJCore database upgrade first.', array( 'status' => 503 ) );
-		}
-
-		$all_ids = array();
-		foreach ( $requested as $customer_id ) {
-			$all_ids = array_merge( $all_ids, $this->get_ops_customer_identity_ids( $customer_id ) );
-		}
-		$all_ids = array_values( array_unique( array_filter( $all_ids ) ) );
-		if ( ! in_array( $primary_id, $all_ids, true ) ) {
-			$all_ids[] = $primary_id;
-		}
-		$placeholders = implode( ',', array_fill( 0, count( $all_ids ), '%s' ) );
-		$existing_ids = $this->table_exists( $pdb, $customer_table )
-			? $pdb->get_col( $pdb->prepare( "SELECT stripe_customer_id FROM `{$customer_table}` WHERE stripe_customer_id IN ({$placeholders})", $all_ids ) )
-			: array();
-		if ( count( array_unique( (array) $existing_ids ) ) !== count( $all_ids ) ) {
-			return new WP_Error( 'ajcore_customer_merge_not_found', 'One or more selected Stripe customers were not found.', array( 'status' => 404 ) );
-		}
-
-		$pdb->query( 'START TRANSACTION' );
-		$pdb->query( $pdb->prepare( "DELETE FROM `{$merge_table}` WHERE primary_customer_id IN ({$placeholders}) OR merged_customer_id IN ({$placeholders})", array_merge( $all_ids, $all_ids ) ) );
-		foreach ( $all_ids as $customer_id ) {
-			if ( $customer_id === $primary_id ) {
-				continue;
-			}
-			$inserted = $pdb->insert(
-				$merge_table,
-				array( 'primary_customer_id' => $primary_id, 'merged_customer_id' => $customer_id, 'created_by' => get_current_user_id(), 'created_at' => current_time( 'mysql' ) ),
-				array( '%s', '%s', '%d', '%s' )
-			);
-			if ( false === $inserted ) {
-				$pdb->query( 'ROLLBACK' );
-				return new WP_Error( 'ajcore_customer_merge_failed', 'The customer identities could not be linked.', array( 'status' => 500 ) );
-			}
-		}
-		$pdb->query( 'COMMIT' );
-
-		return rest_ensure_response( array( 'success' => true, 'primary_customer_id' => $primary_id, 'customer_ids' => $all_ids ) );
+		$result = AJCore_Customer_Merge::merge( (array) $request->get_param( 'customer_ids' ), (string) $request->get_param( 'primary_customer_id' ) );
+		return is_wp_error( $result ) ? $result : rest_ensure_response( array( 'success' => true ) + $result );
 	}
 
 	public function ops_unmerge_customer( WP_REST_Request $request ) {
-		$pdb         = $this->get_portal_db();
-		$merge_table = $this->portal_table( 'aj_portal_customer_merges' );
-		$primary_id  = sanitize_text_field( (string) $request->get_param( 'stripe_customer_id' ) );
-		$merged_id   = sanitize_text_field( (string) $request->get_param( 'merged_customer_id' ) );
-		if ( '' === $merged_id || $primary_id === $merged_id || ! $this->table_exists( $pdb, $merge_table ) ) {
-			return new WP_Error( 'ajcore_invalid_customer_unmerge', 'Choose a linked customer identity to separate.', array( 'status' => 400 ) );
-		}
-		$deleted = $pdb->delete( $merge_table, array( 'primary_customer_id' => $primary_id, 'merged_customer_id' => $merged_id ), array( '%s', '%s' ) );
-		if ( ! $deleted ) {
-			return new WP_Error( 'ajcore_customer_unmerge_not_found', 'That customer identity is not linked to this primary customer.', array( 'status' => 404 ) );
-		}
-		return rest_ensure_response( array( 'success' => true, 'primary_customer_id' => $primary_id, 'merged_customer_id' => $merged_id ) );
+		$primary_id = sanitize_text_field( (string) $request->get_param( 'stripe_customer_id' ) );
+		$merged_id  = sanitize_text_field( (string) $request->get_param( 'merged_customer_id' ) );
+		$result     = AJCore_Customer_Merge::unmerge( $primary_id, $merged_id );
+		return is_wp_error( $result ) ? $result : rest_ensure_response( array( 'success' => true, 'primary_customer_id' => $primary_id, 'merged_customer_id' => $merged_id ) );
 	}
 
 	public function ops_customer_action( WP_REST_Request $request ) {
